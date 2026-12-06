@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         TMDB 助手（续更维护版）
 // @namespace    https://github.com/gi29734401/tmdb-helper
-// @version      1.0.6
+// @version      1.0.7
 // @description  基于原「TMDB 助手 v1.0.2」（MIT 协议）分叉续更：在 themoviedb.org 提供轻量搜索浮层（豆瓣 / 百度百科 / IMDb / 粘贴文本）、海报直传、季编辑器批量单集（灵活排期 + 过滤词剔除重编号 + 平台抓分集 + 分集缩略图抓取/去黑边/裁切/直传）、图片上传页直传及剧集组管理。
 // @author       weige146 (原作者), gi29734401
 // @license      MIT
@@ -33,6 +33,19 @@
      *   分叉并继续维护（原仓库已移除油猴版，转向 tmdb-editor-skill）。
      *
      * 更新日志（续更维护版）：
+     * - v1.0.7：
+     *   1) 国际站链接支持与官方英文名提取：
+     *      - 爱奇艺（iqiyi.com / iq.com）：支持直接粘贴 iq.com/album/... 与 iq.com/play/... 链接；
+     *        抓取国内或国际链接时均自动查询爱奇艺国际站接口获取官方英文名（全大写自动转 Title Case，
+     *        如 LOVE BEYOND VENGEANCE → Love Beyond Vengeance）。
+     *      - 腾讯视频（v.qq.com / wetv.vip）：支持直接粘贴 wetv.vip 剧集链接（共享 cid），链接含英文
+     *        slug 时自动提取英文名；顺手补齐腾讯信息卡剧名与竖版封面。
+     *      - 优酷（youku.com / youku.tv）：支持 youku.tv 剧集/播放页链接（修复 v_nextstage 与
+     *        show_page 的 show_id 解析，并限定域名防误匹配），补齐剧名/简介/封面并自动识别英文名。
+     *      - B站（bilibili.com / bilibili.tv）：支持 bilibili.tv 番剧链接（地区受限时给出明确提示）；
+     *        顺手补齐国内 B站信息卡封面/简介与英文原名识别，补齐 bstarstatic.com 图床 Referer。
+     *      - 芒果TV / 红果短剧：补齐信息卡标题/简介/封面（两平台暂无公开英文名 Web 接口）。
+     *   2) 平台信息卡新增官方英文名展示行与「⧉ 复制英文名」按钮，方便直接粘贴到 TMDB English (en-US)。
      * - v1.0.6：
      *   1) 平台抓分集信息卡新增「⬆ 上传为词条海报」按钮：在季编辑器中除直传本季海报（TvSeason）外，
      *      也可一键将抓到的封面按 2:3 规范直传为剧集主词条海报（TvSeries）。
@@ -2322,6 +2335,28 @@
             .trim();
     }
 
+    // TMDB 英文标题规范化：仅接受含拉丁字母且不含中日韩文字的标题；
+    // 若整串字母全为大写（如爱奇艺国际站 "LOVE BEYOND VENGEANCE"），转为 Title Case。
+    const TMDBH_EN_MINOR_WORDS = new Set(["a", "an", "the", "and", "as", "at", "but", "by", "for", "in", "nor", "of", "on", "or", "per", "so", "to", "up", "yet", "via", "vs"]);
+    const TMDBH_EN_ROMAN = /^(?:II|III|IV|VI|VII|VIII|IX|XI|XII|XIII|XIV|XV)$/;
+    function formatEnglishTitle(raw) {
+        const text = String(raw || "").replace(/\s+/g, " ").trim();
+        if (!text || !/[A-Za-z]/.test(text)) return "";
+        if (/[\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af]/.test(text)) return "";
+        const letters = text.match(/[A-Za-z]/g) || [];
+        const isAllCaps = letters.length >= 2 && text === text.toUpperCase();
+        if (!isAllCaps) return text;
+        const words = text.split(" ");
+        return words.map((word, idx) => {
+            if (TMDBH_EN_ROMAN.test(word)) return word;
+            const lower = word.toLowerCase();
+            if (idx > 0 && idx < words.length - 1 && TMDBH_EN_MINOR_WORDS.has(lower)) {
+                return lower;
+            }
+            return lower.replace(/[a-z]/, (ch) => ch.toUpperCase());
+        }).join(" ");
+    }
+
     // —— URL 解析（纯函数） ——
     // B站：/bangumi/play/ss123 /bangumi/play/ep456 /bangumi/media/md789
     function parseBilibiliUrl(url) {
@@ -2331,14 +2366,31 @@
         return { type: "md", id: match[3] };
     }
 
-    // 爱奇艺：专辑页 HTML 里挖 albumId（三种页面形态各有一个埋点）；
+    // B站国际版（bilibili.tv / Bstation）：/{lang}/play/{season_id}[/{ep_id}]
+    function parseBilibiliTvUrl(url) {
+        const match = String(url || "").match(/bilibili\.tv\/(?:[a-z]{2}(?:-[a-z]+)?\/)?play\/(\d+)/i);
+        return match ? { seasonId: match[1] } : null;
+    }
+
+    // 爱奇艺国际站（iq.com）：/album/...-{code} 或 /play/[... -]{code}
+    function isIqComUrl(url) {
+        return /(?:^|\/\/)(?:www\.|m\.)?iq\.com\/(?:album|play)\//i.test(String(url || ""));
+    }
+
+    function extractIqComShortCode(url) {
+        const clean = String(url || "").split(/[?#]/, 1)[0].replace(/\/+$/, "");
+        const match = clean.match(/\/(?:album|play)\/(?:[^/]+-)?([a-z0-9]{8,20})$/i);
+        return match ? match[1] : "";
+    }
+
+    // 爱奇艺：专辑页 HTML 里挖 albumId（三种页面形态 + iq.com 国际站）；
     // 桌面版单集页（v_）是 JS 空壳没有数据，用移动端 m 站页面（SSR 带选集列表）兜底
     function extractIqiyiAlbumId(url, html) {
         const text = String(html || "");
         let match = null;
         if (/iqiyi\.com\/lib\/m_/i.test(url)) match = text.match(/movlibalbumaid="(\d+)"/i);
         else if (/iqiyi\.com\/a_/i.test(url)) match = text.match(/data-album-id="(\d+)"/i);
-        else match = text.match(/"albumId":\s*"?(\d+)/) || text.match(/"albumId":(\d+),"channelId/);
+        if (!match) match = text.match(/"albumId":\s*"?(\d{6,})/) || text.match(/"albumId":(\d+),"channelId/);
         return match ? match[1] : "";
     }
 
@@ -2349,21 +2401,68 @@
         return match ? match[1] : "";
     }
 
-    // 腾讯视频：/x/cover/{cid}…
+    // 腾讯视频（v.qq.com）与国际站 WeTV（wetv.vip）：共享同一个 cover cid
     function parseQqCoverCid(url) {
-        const match = String(url || "").match(/v\.qq\.com\/x\/cover\/([^/.]+)/i);
-        return match ? match[1] : "";
+        const text = String(url || "");
+        const qq = text.match(/v\.qq\.com\/x\/cover\/([^/?#]+)/i);
+        if (qq) return qq[1].replace(/\.html$/i, "");
+        const wetv = text.match(/wetv\.vip\/(?:[a-z]{2}(?:-[a-z]+)?\/)?(?:play|album)\/([a-z0-9]{10,20})(?=[-/?.#]|$)/i);
+        return wetv ? wetv[1] : "";
     }
 
-    // 优酷：?s=showId 优先；否则 id_XXX.html / vid= 里的视频 ID
+    // 从 WeTV 链接 slug 中提取英文名（如 /en/play/rjae621rec6wtoa-Joy-of-Life → Joy of Life）
+    function parseWetvSlugTitle(url) {
+        const match = String(url || "").match(/wetv\.vip\/(?:[a-z]{2}(?:-[a-z]+)?\/)?(?:play|album)\/[a-z0-9]{10,20}-([^/?#]+)/i);
+        if (!match) return "";
+        let decoded = match[1];
+        try { decoded = decodeURIComponent(decoded); } catch (err) { /* 忽略非法百分号转义 */ }
+        const cleaned = decoded.replace(/[-_]+/g, " ").replace(/\s+/g, " ").trim();
+        return formatEnglishTitle(cleaned);
+    }
+
+    // 优酷（youku.com）与国际站（youku.tv）：?s=showId / show_page / v_nextstage 优先；否则 id_XXX.html / vid=
     function parseYoukuTarget(url) {
         const text = String(url || "");
+        if (!/youku\.(com|tv)/i.test(text)) return null;
         const show = text.match(/[?&]s=([a-zA-Z0-9_-]+)/);
         if (show) return { type: "show", id: show[1] };
-        const vidParam = text.match(/[?&]vid=([a-zA-Z0-9_-]+)/);
+        const showPage = text.match(/\/show_page\/id_z?([a-zA-Z0-9_-]+)\.html/i);
+        if (showPage) return { type: "show", id: showPage[1] };
+        const nextStage = text.match(/\/v_nextstage\/id_([a-f0-9]{16,32})\.html/i);
+        if (nextStage) return { type: "show", id: nextStage[1] };
+        const vidParam = text.match(/[?&]vid=([a-zA-Z0-9_=+-]+)/);
         const idPath = text.match(/id_([a-zA-Z0-9_=]+)\.html/);
-        const videoId = (vidParam ? vidParam[1] : "") || (idPath ? idPath[1].replace(/=+$/, "") : "");
-        return videoId ? { type: "video", id: videoId } : null;
+        const rawId = (vidParam ? vidParam[1] : "") || (idPath ? idPath[1].replace(/=+$/, "") : "");
+        if (!rawId) return null;
+        if (/^[a-f0-9]{20}$/i.test(rawId) && !/^X/i.test(rawId)) return { type: "show", id: rawId };
+        return { type: "video", id: rawId };
+    }
+
+    // B站国际版（bilibili.tv）分集映射
+    function mapBilibiliTvEpisodes(data) {
+        const sections = data && Array.isArray(data.sections) ? data.sections : [];
+        const rows = [];
+        let seq = 0;
+        for (const section of sections) {
+            const eps = section && Array.isArray(section.episodes) ? section.episodes : [];
+            for (const ep of eps) {
+                const badge = String(ep && (ep.badge || (ep.badge_info && ep.badge_info.text)) || "");
+                if (/预告|trailer|teaser|\bpv\b/i.test(badge)) continue;
+                seq += 1;
+                const num = parseInt(String(ep.title || ""), 10) || seq;
+                const name = String(ep.index_title || ep.long_title || ep.short_title || "").trim();
+                rows.push({
+                    episodeNumber: num,
+                    name,
+                    airDate: "",
+                    runtime: Math.round((Number(ep.duration) || 0) / 60000) || 0,
+                    overview: "",
+                    stillUrl: String(ep.cover || "").trim()
+                });
+            }
+            if (rows.length) break; // 优先主正片分组
+        }
+        return rows.filter((row) => row.episodeNumber > 0);
     }
 
     // —— 分集映射（纯函数，输出与粘贴解析同构的表格行） ——
@@ -2595,8 +2694,9 @@
     }
 
     // —— 运行时抓取（GM 跨域请求） ——
-    async function tmdbhSiteGetJSON(url, jsonp) {
-        const response = await tmdbhGmRequest({ method: "GET", url, headers: { "User-Agent": TMDBH_SITE_UA, "Accept": "application/json,text/plain,*/*" }, timeout: 20000 });
+    async function tmdbhSiteGetJSON(url, jsonp, extraHeaders) {
+        const headers = Object.assign({ "User-Agent": TMDBH_SITE_UA, "Accept": "application/json,text/plain,*/*" }, extraHeaders || {});
+        const response = await tmdbhGmRequest({ method: "GET", url, headers, timeout: 20000 });
         if (response.status >= 400) throw new Error(`接口返回 HTTP ${response.status}`);
         const text = jsonp ? tmdbhSiteJsonp(response.responseText) : response.responseText;
         try {
@@ -2651,27 +2751,108 @@
                 }
                 const data = await tmdbhSiteGetJSON(`https://api.bilibili.com/pgc/view/web/season?season_id=${seasonId}`);
                 if (!(data && data.code === 0 && data.result)) throw new Error("B站接口没有返回该季数据");
-                return { title: data.result.title || "", episodes: mapBilibiliEpisodes(data.result) };
+                const res = data.result;
+                const rawEn = formatEnglishTitle(res.origin_name) || formatEnglishTitle(res.alias) || "";
+                return {
+                    title: res.title || "",
+                    englishTitle: rawEn,
+                    overview: String(res.evaluate || "").trim(),
+                    cover: String(res.cover || "").trim(),
+                    episodes: mapBilibiliEpisodes(res)
+                };
+            }
+        },
+        {
+            id: "bilibili-intl",
+            name: "B站国际版",
+            match: (url) => parseBilibiliTvUrl(url),
+            async fetch(url) {
+                const target = parseBilibiliTvUrl(url);
+                const headers = { "Referer": "https://www.bilibili.tv/" };
+                const epResp = await tmdbhSiteGetJSON(
+                    `https://api.bilibili.tv/intl/gateway/web/v2/ogv/play/episodes?season_id=${target.seasonId}&s_locale=en_US&platform=web`,
+                    false,
+                    headers
+                );
+                if (epResp && epResp.code === 10003003) {
+                    throw new Error("B站国际版（bilibili.tv）提示当前 IP 地区不可访问（需切换至东南亚等支持地区）");
+                }
+                if (!(epResp && epResp.code === 0 && epResp.data)) {
+                    throw new Error(`B站国际版接口异常（${(epResp && epResp.message) || `code=${epResp && epResp.code}`}）`);
+                }
+                let title = "";
+                let overview = "";
+                let cover = "";
+                try {
+                    const infoResp = await tmdbhSiteGetJSON(
+                        `https://api.bilibili.tv/intl/gateway/web/v2/ogv/play/season_info?season_id=${target.seasonId}&s_locale=en_US&platform=web`,
+                        false,
+                        headers
+                    );
+                    const info = infoResp && infoResp.code === 0 && ((infoResp.data && infoResp.data.season_info) || infoResp.data);
+                    if (info) {
+                        title = String(info.title || "").trim();
+                        overview = String(info.description || info.evaluate || "").trim();
+                        cover = String(info.vertical_cover || info.cover || info.horizontal_cover || "").trim();
+                    }
+                } catch (err) { /* 详情失败不影响分集 */ }
+                const englishTitle = formatEnglishTitle(title);
+                return {
+                    title: title || englishTitle,
+                    englishTitle,
+                    englishTitleRaw: englishTitle && title !== englishTitle ? title : "",
+                    overview,
+                    cover,
+                    episodes: mapBilibiliTvEpisodes(epResp.data)
+                };
             }
         },
         {
             id: "iqiyi",
             name: "爱奇艺",
-            match: (url) => /iqiyi\.com\/(a_|v_|lib\/m_)/i.test(url),
+            match: (url) => /iqiyi\.com\/(a_|v_|lib\/m_)/i.test(url) || isIqComUrl(url),
             async fetch(url) {
-                // 单集页（v_…）桌面版是 JS 空壳：改抓移动端 SSR 页（去掉查询参数），albumId 埋在选集数据里
-                const pageUrl = /iqiyi\.com\/v_[a-z0-9]+\.html/i.test(url)
-                    ? String(url).match(/https?:\/\/[^?]+/i)[0].replace(/\/\/www\.iqiyi\.com/i, "//m.iqiyi.com")
-                    : url;
-                const html = await tmdbhSiteGetText(pageUrl, TMDBH_SITE_MOBILE_UA);
-                const albumId = extractIqiyiAlbumId(url, html);
-                if (!albumId) throw new Error("爱奇艺页面里没找到专辑 ID（可能需要登录或页面已变化）");
+                const isIntl = isIqComUrl(url);
+                let albumId = "";
+                if (isIntl) {
+                    // iq.com/album/... 页面 SSR 自带 albumId；iq.com/play/... 若为 SPA 壳则按共享短码查国内 SSR 页
+                    try {
+                        const intlHtml = await tmdbhSiteGetText(url);
+                        albumId = extractIqiyiAlbumId(url, intlHtml);
+                    } catch (err) { /* 继续走短码兜底 */ }
+                    if (!albumId) {
+                        const code = extractIqComShortCode(url);
+                        if (code) {
+                            for (const probeUrl of [`https://www.iqiyi.com/a_${code}.html`, `https://m.iqiyi.com/v_${code}.html`]) {
+                                try {
+                                    const probeHtml = await tmdbhSiteGetText(probeUrl, TMDBH_SITE_MOBILE_UA);
+                                    albumId = extractIqiyiAlbumId(probeUrl, probeHtml);
+                                    if (albumId) break;
+                                } catch (err) { /* 尝试下一种路径形态 */ }
+                            }
+                        }
+                    }
+                } else {
+                    // 单集页（v_…）桌面版是 JS 空壳：改抓移动端 SSR 页（去掉查询参数），albumId 埋在选集数据里
+                    const pageUrl = /iqiyi\.com\/v_[a-z0-9]+\.html/i.test(url)
+                        ? String(url).match(/https?:\/\/[^?]+/i)[0].replace(/\/\/www\.iqiyi\.com/i, "//m.iqiyi.com")
+                        : url;
+                    const html = await tmdbhSiteGetText(pageUrl, TMDBH_SITE_MOBILE_UA);
+                    albumId = extractIqiyiAlbumId(url, html);
+                }
+                if (!albumId) throw new Error("爱奇艺页面里没找到专辑 ID（可能需要登录、更换网络地区或页面已变化）");
                 let title = "";
                 let overview = "";
                 let cover = "";
                 let coverFallback = "";
-                try {
-                    const base = await tmdbhSiteGetJSON(`https://pcw-api.iqiyi.com/album/album/baseinfo/${albumId}`);
+                let englishTitle = "";
+                let englishTitleRaw = "";
+                const [baseRes, intlRes] = await Promise.allSettled([
+                    tmdbhSiteGetJSON(`https://pcw-api.iqiyi.com/album/album/baseinfo/${albumId}`),
+                    tmdbhSiteGetJSON(`https://pcw-api.iq.com/api/episodeListSource/${albumId}?platformId=3&modeCode=intl&langCode=en_us&endOrder=1&startOrder=1`)
+                ]);
+                if (baseRes.status === "fulfilled") {
+                    const base = baseRes.value;
                     const rawCover = (base && base.data && base.data.imageUrl) || "";
                     const coverSizes = base && base.data && base.data.imageSize;
                     title = (base && base.data && base.data.name) || "";
@@ -2679,16 +2860,57 @@
                     cover = upgradeIqiyiImageUrl(rawCover, coverSizes, "portrait");
                     const fallback = upgradeIqiyiFallbackUrl(rawCover, coverSizes, "portrait");
                     coverFallback = fallback && fallback !== cover ? fallback : "";
-                } catch (err) { /* 专辑信息拿不到不影响分集 */ }
+                }
+                if (intlRes.status === "fulfilled") {
+                    const rawName = String(intlRes.value && intlRes.value.data && intlRes.value.data.albumName || "").trim();
+                    const formatted = formatEnglishTitle(rawName);
+                    if (formatted) {
+                        englishTitle = formatted;
+                        englishTitleRaw = rawName !== formatted ? rawName : "";
+                    }
+                }
                 const episodes = [];
                 for (let page = 1; page <= 20; page++) {
-                    const data = await tmdbhSiteGetJSON(`https://pcw-api.iqiyi.com/albums/album/avlistinfo?aid=${albumId}&page=${page}&size=100`);
-                    const list = data && data.data && data.data.epsodelist;
-                    if (!Array.isArray(list) || !list.length) break;
-                    episodes.push(...mapIqiyiEpisodes(list));
-                    if (list.length < 100) break;
+                    try {
+                        const data = await tmdbhSiteGetJSON(`https://pcw-api.iqiyi.com/albums/album/avlistinfo?aid=${albumId}&page=${page}&size=100`);
+                        const list = data && data.data && data.data.epsodelist;
+                        if (!Array.isArray(list) || !list.length) break;
+                        episodes.push(...mapIqiyiEpisodes(list));
+                        if (list.length < 100) break;
+                    } catch (err) {
+                        if (page === 1 && isIntl) break;
+                        throw err;
+                    }
                 }
-                return { title, overview, cover, coverFallback, episodes };
+                if (!episodes.length) {
+                    // 海外独占剧兜底：从 iq.com 国际站分集接口读取
+                    try {
+                        const total = Number(intlRes.status === "fulfilled" && intlRes.value && intlRes.value.data && intlRes.value.data.total) || 100;
+                        const cap = Math.min(Math.max(total, 1), 200);
+                        const intlList = await tmdbhSiteGetJSON(`https://pcw-api.iq.com/api/episodeListSource/${albumId}?platformId=3&modeCode=intl&langCode=en_us&startOrder=1&endOrder=${cap}`);
+                        const epg = intlList && intlList.data && Array.isArray(intlList.data.epg) ? intlList.data.epg : [];
+                        epg.forEach((ep, idx) => {
+                            const order = Number(ep.order) || idx + 1;
+                            episodes.push({
+                                episodeNumber: order,
+                                name: String(ep.subTitle || ep.name || "").trim(),
+                                airDate: normalizeAirDate(String(ep.initIssueTime || "").split(" ")[0]),
+                                runtime: Math.round((Number(ep.len) || 0) / 60),
+                                overview: String(ep.focus || "").trim(),
+                                stillUrl: ""
+                            });
+                        });
+                    } catch (err) { /* 兜底失败时按空列表报错 */ }
+                }
+                return {
+                    title: title || englishTitle,
+                    englishTitle,
+                    englishTitleRaw,
+                    overview,
+                    cover,
+                    coverFallback,
+                    episodes
+                };
             }
         },
         {
@@ -2700,24 +2922,30 @@
                 if (!collectionId) throw new Error("芒果TV链接里没找到专辑 ID");
                 const episodes = [];
                 let title = "";
+                let overview = "";
                 for (let page = 1; page <= 20; page++) {
                     const data = await tmdbhSiteGetJSON(`https://pcweb.api.mgtv.com/episode/list?_support=10000000&version=5.5.35&collection_id=${collectionId}&page=${page}&size=50`);
                     const payload = data && data.data;
                     if (!payload) throw new Error("芒果TV接口没有返回数据");
+                    if (page === 1 && payload.info) {
+                        title = String(payload.info.title || "").trim();
+                        overview = String(payload.info.desc || "").trim();
+                    }
                     episodes.push(...mapMgtvEpisodes(payload.list));
                     if (!payload.total_page || Number(payload.current_page) >= Number(payload.total_page)) break;
                 }
-                return { title, episodes };
+                return { title, overview, episodes };
             }
         },
         {
             id: "qq",
-            name: "腾讯视频",
+            name: "腾讯视频 / WeTV",
             match: (url) => parseQqCoverCid(url),
             async fetch(url) {
                 const cid = parseQqCoverCid(url);
                 const index = await tmdbhSiteGetJSON(`https://data.video.qq.com/fcgi-bin/data?otype=json&tid=431&idlist=${encodeURIComponent(cid)}&appid=10001005&appkey=0d1a9ddd94de871b`, true);
-                const videoIds = index && index.results && index.results[0] && index.results[0].fields && index.results[0].fields.video_ids;
+                const fields = (index && index.results && index.results[0] && index.results[0].fields) || {};
+                const videoIds = fields.video_ids;
                 if (!Array.isArray(videoIds) || !videoIds.length) throw new Error("腾讯视频没返回分集列表");
                 const rows = [];
                 for (let start = 0; start < videoIds.length; start += 30) {
@@ -2725,7 +2953,14 @@
                     const data = await tmdbhSiteGetJSON(`https://union.video.qq.com/fcgi-bin/data?otype=json&tid=682&appid=20001238&appkey=6c03bbe9658448a4&idlist=${idlist}`, true);
                     if (data && Array.isArray(data.results)) rows.push(...mapQqUnionEpisodes(data.results.map((item) => item.fields)));
                 }
-                return { title: "", episodes: rows };
+                const englishTitle = parseWetvSlugTitle(url);
+                const cover = String(fields.new_pic_vt || "").trim().replace(/^http:(\/\/[^/]*qpic\.cn\/)/i, "https:$1");
+                return {
+                    title: String(fields.title || "").trim() || englishTitle,
+                    englishTitle,
+                    cover,
+                    episodes: rows
+                };
             }
         },
         {
@@ -2738,30 +2973,54 @@
                 const html = await tmdbhSiteGetText(`https://hongguoduanju.com/detail?series_id=${match[1]}`);
                 const result = parseHongguoSeries(html);
                 if (!result.episodes.length) throw new Error(`红果没返回《${result.title || "该剧"}》的分集列表`);
-                return { title: result.title, episodes: result.episodes };
+                return result;
             }
         },
         {
             id: "youku",
             name: "优酷",
-            match: (url) => parseYoukuTarget(url),
+            match: (url) => Boolean(parseYoukuTarget(url)),
             async fetch(url) {
-                let target = parseYoukuTarget(url);
+                const target = parseYoukuTarget(url);
                 let showId = target.type === "show" ? target.id : "";
                 if (!showId) {
-                    const video = await tmdbhSiteGetJSON(`https://openapi.youku.com/v2/videos/show.json?video_id=${target.id}&ext=show&client_id=0dec1b5a3cb570c1&package=com.huawei.hwvplayer.youku`);
+                    const video = await tmdbhSiteGetJSON(`https://openapi.youku.com/v2/videos/show.json?video_id=${encodeURIComponent(target.id)}&ext=show&client_id=0dec1b5a3cb570c1&package=com.huawei.hwvplayer.youku`);
                     if (video && video.error) throw new Error("优酷没找到该视频（链接可能已失效）");
                     showId = (video && video.show && video.show.id) || target.id;
                 }
-                const episodes = [];
-                for (let page = 1; page <= 20; page++) {
-                    const data = await tmdbhSiteGetJSON(`https://openapi.youku.com/v2/shows/videos.json?show_id=${showId}&show_videotype=${encodeURIComponent("正片")}&page=${page}&count=30&client_id=0dec1b5a3cb570c1&package=com.huawei.hwvplayer.youku`);
-                    if (data && data.error) throw new Error("优酷开放接口返回错误（接口老旧，可能已停用）");
-                    const list = data && Array.isArray(data.videos) ? data.videos : [];
-                    episodes.push(...mapYoukuVideos(list));
-                    if (!list.length || !data.total || page * 30 >= Number(data.total)) break;
-                }
-                return { title: "", episodes };
+                let title = "";
+                let overview = "";
+                let cover = "";
+                let englishTitle = "";
+                let englishTitleRaw = "";
+                try {
+                    const show = await tmdbhSiteGetJSON(`https://openapi.youku.com/v2/shows/show.json?show_id=${encodeURIComponent(showId)}&client_id=0dec1b5a3cb570c1&package=com.huawei.hwvplayer.youku`);
+                    if (show && !show.error) {
+                        title = String(show.name || "").trim();
+                        overview = String(show.description || "").trim();
+                        cover = String(show.poster_large || show.poster || "").trim().replace(/^http:(\/\/[^/]*ykimg\.com\/)/i, "https:$1");
+                        const formatted = formatEnglishTitle(title);
+                        if (formatted) {
+                            englishTitle = formatted;
+                            englishTitleRaw = title !== formatted ? title : "";
+                        }
+                    }
+                } catch (err) { /* 剧集详情获取失败不影响分集 */ }
+                const fetchPages = async (withTypeFilter) => {
+                    const items = [];
+                    const typeQuery = withTypeFilter ? `&show_videotype=${encodeURIComponent("正片")}` : "";
+                    for (let page = 1; page <= 20; page++) {
+                        const data = await tmdbhSiteGetJSON(`https://openapi.youku.com/v2/shows/videos.json?show_id=${encodeURIComponent(showId)}${typeQuery}&page=${page}&count=30&client_id=0dec1b5a3cb570c1&package=com.huawei.hwvplayer.youku`);
+                        if (data && data.error) throw new Error("优酷开放接口返回错误（接口老旧，可能已停用）");
+                        const list = data && Array.isArray(data.videos) ? data.videos : [];
+                        items.push(...mapYoukuVideos(list));
+                        if (!list.length || !data.total || page * 30 >= Number(data.total)) break;
+                    }
+                    return items;
+                };
+                let episodes = await fetchPages(true);
+                if (!episodes.length) episodes = await fetchPages(false);
+                return { title, englishTitle, englishTitleRaw, overview, cover, episodes };
             }
         }
     ];
@@ -2782,6 +3041,7 @@
     function tmdbhImageReferer(url) {
         const text = String(url || "");
         if (/hdslb\.com/i.test(text)) return "https://www.bilibili.com/";
+        if (/bstarstatic\.com/i.test(text)) return "https://www.bilibili.tv/";
         if (/iqiyipic\.com|iqiyi\.com/i.test(text)) return "https://www.iqiyi.com/";
         if (/qpic\.cn/i.test(text)) return "https://v.qq.com/";
         if (/hitv\.com/i.test(text)) return "https://www.mgtv.com/";
@@ -3860,8 +4120,8 @@
                         <label class="tmdbh-field">过滤词（TMDB-Import 同款：粘贴解析时命中标题的行剔除，剩余集自动重编号、保留原有缺集）
                             <input data-role="ep-filter-words" value="${tmdbhEscAttr(cfg.filters.words)}" placeholder="PV,预告,花絮,特典,NCOP,NCED">
                         </label>
-                        <label class="tmdbh-field">或粘贴流媒体平台剧集页链接抓分集（B站 bangumi / 爱奇艺 / 腾讯视频 / 芒果TV / 优酷 / 红果短剧）；直接输入剧名则并行搜索红果 + B站
-                            <input data-role="site-url" value="${tmdbhEscAttr(state.siteUrlQuery)}" placeholder="剧名搜索：如 凡人修仙传 ｜ 链接：https://hongguoduanju.com/player/… ｜ https://www.bilibili.com/bangumi/play/ss… ｜ https://www.iqiyi.com/a_…">
+                        <label class="tmdbh-field">或粘贴流媒体平台剧集页链接抓分集（B站 / bilibili.tv / 爱奇艺 / iq.com / 腾讯 / WeTV / 芒果TV / 优酷 / youku.tv / 红果短剧）；直接输入剧名则并行搜索红果 + B站
+                            <input data-role="site-url" value="${tmdbhEscAttr(state.siteUrlQuery)}" placeholder="剧名搜索：如 凡人修仙传 ｜ 链接：iqiyi.com / iq.com / wetv.vip / youku.tv / bilibili.tv …">
                         </label>
                         ${state.siteCandidates.length ? `
                             <div class="tmdbh-site-cands">
@@ -3880,7 +4140,9 @@
                                 ${state.siteMeta.cover ? `<img src="${tmdbhEscAttr(state.siteMeta.cover)}" alt="封面" referrerpolicy="no-referrer" data-action="site-cover-copy" title="点击复制封面直链（到上传图片页可直传为海报）" role="button" tabindex="0">` : ""}
                                 <div class="tmdbh-site-meta-copy">
                                     <b>${tmdbhEsc(state.siteMeta.title || "（未命名）")}</b>
+                                    ${state.siteMeta.englishTitle ? `<small style="color:var(--tmdbh-accent);font-weight:600;" title="${tmdbhEscAttr(state.siteMeta.englishTitleRaw ? `官方原值：${state.siteMeta.englishTitleRaw}（已转为 TMDB 推荐 Title Case）` : "国际站官方英文名")}">EN: ${tmdbhEsc(state.siteMeta.englishTitle)}</small>` : ""}
                                     <small>${tmdbhEsc(state.siteMeta.platform)}${state.siteMeta.episodeCnt ? ` · ${state.siteMeta.episodeCnt} 集` : ""}${state.siteMeta.overview ? ` · ${tmdbhEsc(tmdbhTruncate(state.siteMeta.overview, 60))}` : ""}</small>
+                                    ${state.siteMeta.englishTitle ? `<button type="button" class="tmdbh-btn compact" data-action="site-en-copy" title="复制英文名用于 TMDB English (en-US) 翻译">⧉ 复制英文名</button>` : ""}
                                     ${state.siteMeta.cover ? `<button type="button" class="tmdbh-btn compact" data-action="site-cover-copy">⧉ 复制直链</button>` : ""}
                                     ${state.siteMeta.cover && pageContext.tvId != null ? `<button type="button" class="tmdbh-btn compact ${isLoading("cover-upload") ? "loading" : ""}" data-action="site-cover-upload" ${isLoading("cover-upload") ? "disabled" : ""} title="下载封面 → 按 TMDB 规范处理 → 直传为本季海报">⬆ 上传为季海报</button>` : ""}
                                     ${state.siteMeta.cover && pageContext.tvId != null ? `<button type="button" class="tmdbh-btn compact ${isLoading("series-cover-upload") ? "loading" : ""}" data-action="site-cover-upload-series" ${isLoading("series-cover-upload") ? "disabled" : ""} title="下载封面 → 按 TMDB 规范处理 → 直传为剧集主词条海报">⬆ 上传为词条海报</button>` : ""}
@@ -4458,6 +4720,8 @@
             state.siteMeta = {
                 platform: platformName,
                 title: String(result.title || "").trim(),
+                englishTitle: String(result.englishTitle || "").trim(),
+                englishTitleRaw: String(result.englishTitleRaw || "").trim(),
                 overview: String(result.overview || "").trim(),
                 cover: String(result.cover || "").trim(),
                 coverFallback: String(result.coverFallback || "").trim(),
@@ -4478,7 +4742,7 @@
             const url = String(rawUrl || "").trim();
             if (!url) throw new Error("请先粘贴平台剧集页链接或剧名");
             const site = matchSiteSource(url);
-            if (!site) throw new Error("没有匹配的平台抓取器（支持：哔哩哔哩 / 爱奇艺 / 腾讯视频 / 芒果TV / 优酷 / 红果短剧；输入剧名则搜索红果）");
+            if (!site) throw new Error("没有匹配的平台抓取器（支持：B站/bilibili.tv / 爱奇艺/iq.com / 腾讯/wetv.vip / 芒果TV / 优酷/youku.tv / 红果短剧；输入剧名则搜索红果 + B站）");
             const result = await site.fetch(url, { config: configStore.get() });
             await applySiteEpisodes(site.name, result);
         }
@@ -5874,6 +6138,11 @@
                     } finally {
                         setLoading("site-fetch", false);
                     }
+                } else if (action === "site-en-copy") {
+                    const en = state.siteMeta && state.siteMeta.englishTitle;
+                    if (!en) return;
+                    await tmdbhCopyText(en);
+                    toast(`已复制英文名：${en}`, "ok");
                 } else if (action === "site-cover-copy") {
                     const cover = state.siteMeta && state.siteMeta.cover;
                     if (!cover) return;

@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         TMDB 助手（续更维护版）
 // @namespace    https://github.com/gi29734401/tmdb-helper
-// @version      1.0.5
+// @version      1.0.6
 // @description  基于原「TMDB 助手 v1.0.2」（MIT 协议）分叉续更：在 themoviedb.org 提供轻量搜索浮层（豆瓣 / 百度百科 / IMDb / 粘贴文本）、海报直传、季编辑器批量单集（灵活排期 + 过滤词剔除重编号 + 平台抓分集 + 分集缩略图抓取/去黑边/裁切/直传）、图片上传页直传及剧集组管理。
 // @author       weige146 (原作者), gi29734401
 // @license      MIT
@@ -33,6 +33,9 @@
      *   分叉并继续维护（原仓库已移除油猴版，转向 tmdb-editor-skill）。
      *
      * 更新日志（续更维护版）：
+     * - v1.0.6：
+     *   1) 平台抓分集信息卡新增「⬆ 上传为词条海报」按钮：在季编辑器中除直传本季海报（TvSeason）外，
+     *      也可一键将抓到的封面按 2:3 规范直传为剧集主词条海报（TvSeries）。
      * - v1.0.5：
      *   1) 修复单集剧照上传（POST /image）全报 HTTP 500 的问题：经 TMDB 官方单集剧照页 kendoUpload
      *      实测，TvEpisode 的 type 字段必须为 "backdrop" 而非 "still"（同步修复图片上传页手动选
@@ -3879,7 +3882,8 @@
                                     <b>${tmdbhEsc(state.siteMeta.title || "（未命名）")}</b>
                                     <small>${tmdbhEsc(state.siteMeta.platform)}${state.siteMeta.episodeCnt ? ` · ${state.siteMeta.episodeCnt} 集` : ""}${state.siteMeta.overview ? ` · ${tmdbhEsc(tmdbhTruncate(state.siteMeta.overview, 60))}` : ""}</small>
                                     ${state.siteMeta.cover ? `<button type="button" class="tmdbh-btn compact" data-action="site-cover-copy">⧉ 复制直链</button>` : ""}
-                            ${state.siteMeta.cover && pageContext.tvId != null ? `<button type="button" class="tmdbh-btn compact ${isLoading("cover-upload") ? "loading" : ""}" data-action="site-cover-upload" ${isLoading("cover-upload") ? "disabled" : ""} title="下载封面 → 按 TMDB 规范处理 → 直传为本季海报">⬆ 上传为季海报</button>` : ""}
+                                    ${state.siteMeta.cover && pageContext.tvId != null ? `<button type="button" class="tmdbh-btn compact ${isLoading("cover-upload") ? "loading" : ""}" data-action="site-cover-upload" ${isLoading("cover-upload") ? "disabled" : ""} title="下载封面 → 按 TMDB 规范处理 → 直传为本季海报">⬆ 上传为季海报</button>` : ""}
+                                    ${state.siteMeta.cover && pageContext.tvId != null ? `<button type="button" class="tmdbh-btn compact ${isLoading("series-cover-upload") ? "loading" : ""}" data-action="site-cover-upload-series" ${isLoading("series-cover-upload") ? "disabled" : ""} title="下载封面 → 按 TMDB 规范处理 → 直传为剧集主词条海报">⬆ 上传为词条海报</button>` : ""}
                                 </div>
                             </div>` : ""}
                         <div class="tmdbh-row">
@@ -4516,19 +4520,29 @@
             await applySiteEpisodes("红果短剧", parseHongguoSeries(html));
         }
 
-        // 平台抓到的封面一键直传为季海报：同源抓官方季海报页拿上传配置，下载封面 → 规范处理 → POST /image
-        async function uploadSiteCoverAsSeasonPoster() {
+        // 平台抓到的封面一键直传为季海报 / 剧集主词条海报：同源抓官方海报页拿上传配置，下载封面 → 规范处理 → POST /image
+        async function uploadSiteCoverPoster(targetKind) {
             const meta = state.siteMeta;
             if (!meta || !meta.cover) {
                 toast("信息卡里没有封面可上传", "err");
                 return;
             }
-            setLoading("cover-upload", true);
+            const isSeries = targetKind === "series";
+            const loadingKey = isSeries ? "series-cover-upload" : "cover-upload";
+            const label = isSeries ? "词条海报" : "季海报";
+            const expectedMediaType = isSeries ? "TvSeries" : "TvSeason";
+            const pageUrl = isSeries
+                ? `/tv/${Number(pageContext.tvId)}/images/posters`
+                : `/tv/${Number(pageContext.tvId)}/season/${Number(effectiveSeason())}/images/posters`;
+            setLoading(loadingKey, true);
             try {
-                const season = effectiveSeason();
-                const pageHtml = await fetch(`/tv/${Number(pageContext.tvId)}/season/${Number(season)}/images/posters`, { credentials: "same-origin" }).then((r) => r.text());
+                const pageResp = await fetch(pageUrl, { credentials: "same-origin" });
+                if (!pageResp.ok) throw new Error(`读取官方${label}页失败（HTTP ${pageResp.status}，请确认已登录 TMDB）`);
+                const pageHtml = await pageResp.text();
                 const config = parseImageUploadConfig(pageHtml);
-                if (!config || config.mediaType !== "TvSeason") throw new Error("季海报页没有解析到上传配置（请确认官方页面处于登录状态）");
+                if (!config || config.mediaType !== expectedMediaType) {
+                    throw new Error(`${label}页没有解析到上传配置（请确认官方页面处于登录状态）`);
+                }
                 const cfg = configStore.get();
                 const coverUrls = [meta.cover];
                 if (meta.coverFallback) coverUrls.push(meta.coverFallback);
@@ -4537,12 +4551,12 @@
                     defaultReferer: location.origin,
                     filePrefix: "site-cover"
                 });
-                await uploadPosterFile(prepared.file, config);
-                toast(`季海报已直传（${prepared.width}×${prepared.height}${prepared.notes.length ? `，${prepared.notes[0]}` : ""}），官方季图片页刷新可见`, "ok");
+                await uploadPosterFile(prepared.file, Object.assign({}, config, { type: "poster" }));
+                toast(`${label}已直传（${prepared.width}×${prepared.height}${prepared.notes.length ? `，${prepared.notes[0]}` : ""}），官方${isSeries ? "剧集" : "季"}图片页刷新可见`, "ok");
             } catch (err) {
-                toast(`上传失败：${err.message}`, "err");
+                toast(`上传${label}失败：${err.message}`, "err");
             } finally {
-                setLoading("cover-upload", false);
+                setLoading(loadingKey, false);
             }
         }
 
@@ -5866,7 +5880,9 @@
                     await tmdbhCopyText(cover);
                     toast("封面直链已复制：到「上传图片」页粘贴后可直传为海报", "ok");
                 } else if (action === "site-cover-upload") {
-                    await uploadSiteCoverAsSeasonPoster();
+                    await uploadSiteCoverPoster("season");
+                } else if (action === "site-cover-upload-series") {
+                    await uploadSiteCoverPoster("series");
                 } else if (action === "ep-pull-tmdb") {
                     await pullSeasonFromTmdb();
                 } else if (action === "ep-generate") {

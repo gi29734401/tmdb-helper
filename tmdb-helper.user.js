@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         TMDB 助手（续更维护版）
 // @namespace    https://github.com/gi29734401/tmdb-helper
-// @version      1.0.3
+// @version      1.0.4
 // @description  基于原「TMDB 助手 v1.0.2」（MIT 协议）分叉续更：在 themoviedb.org 提供轻量搜索浮层（豆瓣 / 百度百科 / IMDb / 粘贴文本）、海报直传、季编辑器批量单集（灵活排期 + 过滤词剔除重编号 + 平台抓分集 + 分集缩略图抓取/去黑边/裁切/直传）、图片上传页直传及剧集组管理。
 // @author       weige146 (原作者), gi29734401
 // @license      MIT
@@ -33,6 +33,16 @@
      *   分叉并继续维护（原仓库已移除油猴版，转向 tmdb-editor-skill）。
      *
      * 更新日志（续更维护版）：
+     * - v1.0.4：
+     *   1) 爱奇艺分集剧照与专辑封面优先请求原生无缩放原图（_0_0.jpg 并升级 https://），解决剧照
+     *      被 1248×702 档位卡在 1280×720 门槛下的问题；若个别老资源原图不可用，自动回退到
+     *      imageSize 中对应方向的最大档位（剧照取最大横图、海报取最大竖图）。
+     *   2) 修复爱奇艺专辑封面（cover）未升高清导致「上传为季海报」拿到 120×160 缩略图（裁切后
+     *      107×160）报错的问题。
+     *   3) 图片抓取支持偶发网络错误/超时自动重试 1 次，并在重新抓取平台分集或手动修改缩略图 URL
+     *      时清理对应预处理缓存。
+     *   4) 分集缩略图区新增「自动去黑边」开关（可保存配置，避免暗场剧照边缘被误裁）；本地选图
+     *      在 file.type 为空时按文件名后缀兜底识别 MIME（兼容 Windows 下的 .avif 等）。
      * - v1.0.3：
      *   1) 修复图片抓取报「不支持的图片格式：image/avif」问题：下载请求头不再主动声明 Accept: image/avif
      *      （避免腾讯 puui.qpic.cn 等图床优先返回 AVIF），同时预处理白名单补充支持 image/avif 兜底解码，
@@ -97,7 +107,7 @@
         tmdb: { apiKey: "" },
         filters: { words: "PV,预告,花絮,特典,NCOP,NCED,CM,菜单,Menu,Special" },
         episodes: { delayMs: 1000, retries: 1 },
-        stills: { delayMs: 1500 },
+        stills: { delayMs: 1500, retries: 1, trimBlackBars: true },
         panel: { x: null, y: null }
     });
 
@@ -137,6 +147,8 @@
         merged.episodes.delayMs = tmdbhClampInt(merged.episodes.delayMs, 0, 60000, 1000);
         merged.episodes.retries = tmdbhClampInt(merged.episodes.retries, 0, 3, 1);
         merged.stills.delayMs = tmdbhClampInt(merged.stills.delayMs, 0, 60000, 1500);
+        merged.stills.retries = tmdbhClampInt(merged.stills.retries, 0, 3, 1);
+        merged.stills.trimBlackBars = merged.stills.trimBlackBars !== false;
         merged.panel.x = tmdbhNumOrNull(merged.panel.x);
         merged.panel.y = tmdbhNumOrNull(merged.panel.y);
         return merged;
@@ -2369,24 +2381,52 @@
         return rows;
     }
 
-    // 爱奇艺封面升级到最大档：imageSize 数组里挑面积最大的 W_H，按 TMDB-Import 规则拼进 URL。
-    // 实测裸 imageUrl 只有 120×160 移动小图，追加 _1248_702 后为 1248×702（平台最大 16:9 档）。
-    function upgradeIqiyiImageUrl(url, sizes) {
-        const base = String(url || "").trim();
-        if (!base || !Array.isArray(sizes) || !sizes.length) return base;
-        let best = "";
-        let bestArea = 0;
-        for (const item of sizes) {
-            const match = String(item || "").match(/^(\d+)_(\d+)$/);
-            if (!match) continue;
-            const area = Number(match[1]) * Number(match[2]);
-            if (area > bestArea) {
-                bestArea = area;
-                best = `${match[1]}_${match[2]}`;
+    // 爱奇艺图片 URL 归一化：升级 https 并剥离已有 _W_H 尺寸后缀与扩展名
+    function normalizeIqiyiImageBase(url) {
+        const text = String(url || "").trim().replace(/^http:(\/\/[^/]*iqiyipic\.com\/)/i, "https:$1");
+        if (!text) return "";
+        return text.replace(/(?:_\d{1,4}_\d{1,4})?\.[^./?]+(?:\?.*)?$/, "");
+    }
+
+    // 爱奇艺回退档位：按方向（portrait 竖图 / landscape 横图）从 imageSize 挑面积最大的 W_H
+    function upgradeIqiyiFallbackUrl(url, sizes, orientation) {
+        const raw = String(url || "").trim().replace(/^http:(\/\/[^/]*iqiyipic\.com\/)/i, "https:$1");
+        if (!raw || !Array.isArray(sizes) || !sizes.length) return raw;
+        const pickBest = (filterFn) => {
+            let best = "";
+            let bestArea = 0;
+            for (const item of sizes) {
+                const match = String(item || "").match(/^(\d+)_(\d+)$/);
+                if (!match) continue;
+                const w = Number(match[1]);
+                const h = Number(match[2]);
+                if (filterFn && !filterFn(w, h)) continue;
+                const area = w * h;
+                if (area > bestArea) {
+                    bestArea = area;
+                    best = `${w}_${h}`;
+                }
             }
+            return best;
+        };
+        let best = "";
+        if (orientation === "portrait") best = pickBest((w, h) => h > w);
+        else if (orientation === "landscape") best = pickBest((w, h) => w > h);
+        if (!best) best = pickBest(null);
+        if (!best) return raw;
+        return `${normalizeIqiyiImageBase(raw)}_${best}.jpg`;
+    }
+
+    // 爱奇艺原图升级：实测裸 imageUrl 仅 120×160，imageSize 最大横图 1248×702 也略低于 TMDB 1280×720；
+    // 追加 _0_0.jpg 可直接获取图床原生无缩放原图（如剧照 1920×1080、竖版海报 600×800+）。
+    function upgradeIqiyiImageUrl(url, sizes, orientation) {
+        const raw = String(url || "").trim();
+        if (!raw) return "";
+        if (/iqiyipic\.com/i.test(raw)) {
+            const base = normalizeIqiyiImageBase(raw);
+            if (base) return `${base}_0_0.jpg`;
         }
-        if (!best) return base;
-        return `${base.replace(/\.[^.]+$/, "")}_${best}.jpg`;
+        return upgradeIqiyiFallbackUrl(raw, sizes, orientation);
     }
 
     function mapIqiyiEpisodes(epsodelist) {
@@ -2396,13 +2436,16 @@
             let runtime = 0;
             if (parts.length === 3) runtime = Number(parts[0]) * 60 + Number(parts[1]);
             else if (parts.length === 2) runtime = Number(parts[0]);
+            const stillUrl = upgradeIqiyiImageUrl(ep.imageUrl, ep.imageSize, "landscape");
+            const stillFallbackUrl = upgradeIqiyiFallbackUrl(ep.imageUrl, ep.imageSize, "landscape");
             return {
                 episodeNumber: Number(ep.order) || 0,
                 name: String(ep.subtitle || ep.name || "").trim(),
                 airDate: normalizeAirDate(ep.period || ""),
                 runtime,
                 overview: String(ep.description || "").replace(/\s*\n\s*/g, " ").trim(),
-                stillUrl: upgradeIqiyiImageUrl(ep.imageUrl, ep.imageSize)
+                stillUrl,
+                stillFallbackUrl: stillFallbackUrl && stillFallbackUrl !== stillUrl ? stillFallbackUrl : ""
             };
         }).filter((row) => row.episodeNumber > 0);
     }
@@ -2616,11 +2659,16 @@
                 let title = "";
                 let overview = "";
                 let cover = "";
+                let coverFallback = "";
                 try {
                     const base = await tmdbhSiteGetJSON(`https://pcw-api.iqiyi.com/album/album/baseinfo/${albumId}`);
+                    const rawCover = (base && base.data && base.data.imageUrl) || "";
+                    const coverSizes = base && base.data && base.data.imageSize;
                     title = (base && base.data && base.data.name) || "";
                     overview = (base && base.data && base.data.description) || "";
-                    cover = (base && base.data && base.data.imageUrl) || "";
+                    cover = upgradeIqiyiImageUrl(rawCover, coverSizes, "portrait");
+                    const fallback = upgradeIqiyiFallbackUrl(rawCover, coverSizes, "portrait");
+                    coverFallback = fallback && fallback !== cover ? fallback : "";
                 } catch (err) { /* 专辑信息拿不到不影响分集 */ }
                 const episodes = [];
                 for (let page = 1; page <= 20; page++) {
@@ -2630,7 +2678,7 @@
                     episodes.push(...mapIqiyiEpisodes(list));
                     if (list.length < 100) break;
                 }
-                return { title, overview, cover, episodes };
+                return { title, overview, cover, coverFallback, episodes };
             }
         },
         {
@@ -3870,6 +3918,10 @@
                             <button class="tmdbh-btn ${isLoading("stills-fetch") ? "loading" : ""}" data-action="stills-fetch" ${rows.some((ep) => ep.stillUrl) && !isLoading("stills-fetch") ? "" : "disabled"} title="把表格里填了 URL 的缩略图抓取到本地并按规范预处理">⬇ 抓取并预处理（${rows.filter((ep) => ep.stillUrl).length}）</button>
                             <button class="tmdbh-btn ${isLoading("stills-submit") ? "loading" : ""}" data-action="stills-submit" ${!isLoading("stills-submit") ? "" : "disabled"} title="把已就绪的缩略图直传到 TMDB（POST /image，TvEpisode/still）">⬆ 上传已就绪缩略图</button>
                             <a class="tmdbh-btn" href="${tmdbhEscAttr(episodeStillsPageUrl(pageContext.tvId, effectiveSeason(), 1))}" target="_blank" title="官方单集剧照页（可查看上传结果）">官方剧照页示例</a>
+                            <label style="display:inline-flex;align-items:center;gap:4px;font-size:12px;color:var(--tmdbh-muted);cursor:pointer;user-select:none;margin-left:4px;" title="关闭后跳过黑边检测，可避免暗场剧照边缘（如黑色头发/衣物）被误裁">
+                                <input type="checkbox" data-role="stills-trim-black" ${cfg.stills.trimBlackBars ? "checked" : ""}>
+                                自动去黑边
+                            </label>
                         </div>
                         <div class="tmdbh-hint">流程：表格里给需要的集填图片直链 → 「抓取并预处理」（低分辨率会明确报错，禁止放大）→ 「上传已就绪缩略图」。新提交的分集需先「提交分集」拿到集 ID 后才能上传。</div>
                     </div>
@@ -4397,8 +4449,10 @@
                 title: String(result.title || "").trim(),
                 overview: String(result.overview || "").trim(),
                 cover: String(result.cover || "").trim(),
+                coverFallback: String(result.coverFallback || "").trim(),
                 episodeCnt: Number(result.episodeCnt) || rows.length
             };
+            stillFiles.clear();
             state.stillStatus = new Map();
             resetEpisodeProgress();
             await refreshExistingEpisodes();
@@ -4468,19 +4522,14 @@
                 const pageHtml = await fetch(`/tv/${Number(pageContext.tvId)}/season/${Number(season)}/images/posters`, { credentials: "same-origin" }).then((r) => r.text());
                 const config = parseImageUploadConfig(pageHtml);
                 if (!config || config.mediaType !== "TvSeason") throw new Error("季海报页没有解析到上传配置（请确认官方页面处于登录状态）");
-                const response = await tmdbhGmRequest({
-                    method: "GET",
-                    url: meta.cover,
-                    headers: { Referer: tmdbhImageReferer(meta.cover) || location.origin, "Accept": "image/jpeg,image/png,image/webp,image/*;q=0.8" },
-                    responseType: "blob",
-                    timeout: 30000
+                const cfg = configStore.get();
+                const coverUrls = [meta.cover];
+                if (meta.coverFallback) coverUrls.push(meta.coverFallback);
+                const prepared = await fetchAndPrepareImageWithFallback(coverUrls, "poster", {
+                    retries: cfg.stills.retries,
+                    defaultReferer: location.origin,
+                    filePrefix: "site-cover"
                 });
-                if (response.status >= 400) throw new Error(`封面下载失败（HTTP ${response.status}）`);
-                const blob = response.response;
-                if (!blob || typeof blob !== "object") throw new Error("封面下载结果为空");
-                const ext = (blob.type && blob.type.split("/")[1] || "jpg").replace(/[^a-z0-9]/gi, "") || "jpg";
-                const file = new File([blob], `site-cover.${ext}`, { type: blob.type || "image/jpeg" });
-                const prepared = await prepareImageForUpload(file, "poster");
                 await uploadPosterFile(prepared.file, config);
                 toast(`季海报已直传（${prepared.width}×${prepared.height}${prepared.notes.length ? `，${prepared.notes[0]}` : ""}），官方季图片页刷新可见`, "ok");
             } catch (err) {
@@ -4783,16 +4832,94 @@
             }
         }
 
+        function resolveImageMime(file) {
+            const raw = String(file && file.type || "").split(";")[0].trim().toLowerCase();
+            if (raw && raw !== "application/octet-stream") return raw;
+            const name = String(file && file.name || "").toLowerCase();
+            if (/\.jpe?g$/.test(name)) return "image/jpeg";
+            if (/\.png$/.test(name)) return "image/png";
+            if (/\.webp$/.test(name)) return "image/webp";
+            if (/\.avif$/.test(name)) return "image/avif";
+            return raw;
+        }
+
+        async function fetchImageBlobWithRetry(url, retries, defaultReferer) {
+            const maxTries = Math.max(1, 1 + (Number(retries) || 0));
+            const referer = tmdbhImageReferer(url) || defaultReferer || "";
+            const headers = Object.assign(
+                { "Accept": "image/jpeg,image/png,image/webp,image/*;q=0.8" },
+                referer ? { "Referer": referer } : {}
+            );
+            let lastErr = null;
+            for (let attempt = 1; attempt <= maxTries; attempt++) {
+                try {
+                    const response = await tmdbhGmRequest({
+                        method: "GET",
+                        url,
+                        headers,
+                        responseType: "blob",
+                        timeout: 30000
+                    });
+                    if (response.status >= 400) {
+                        const err = new Error(`HTTP ${response.status}`);
+                        err.noRetry = response.status < 500 && response.status !== 429;
+                        throw err;
+                    }
+                    const blob = response.response;
+                    if (!blob || typeof blob !== "object" || blob.size === 0) {
+                        throw new Error("下载结果为空");
+                    }
+                    return blob;
+                } catch (err) {
+                    lastErr = err;
+                    if ((err && err.noRetry) || attempt >= maxTries) break;
+                    await tmdbhSleep(600);
+                }
+            }
+            throw lastErr || new Error("网络请求失败");
+        }
+
+        async function fetchAndPrepareImageWithFallback(urls, typeLabel, options) {
+            const opts = options && typeof options === "object" ? options : {};
+            const list = Array.from(new Set(
+                (Array.isArray(urls) ? urls : [urls]).map((u) => String(u || "").trim()).filter(Boolean)
+            ));
+            let firstValidationErr = null;
+            let lastErr = null;
+            for (const candidateUrl of list) {
+                let blob;
+                try {
+                    blob = await fetchImageBlobWithRetry(candidateUrl, opts.retries, opts.defaultReferer);
+                } catch (err) {
+                    lastErr = err;
+                    continue;
+                }
+                const cleanType = String(blob.type || "").split(";")[0].trim().toLowerCase();
+                const ext = (cleanType.split("/")[1] || "jpg").replace(/[^a-z0-9]/gi, "") || "jpg";
+                const raw = new File([blob], `${opts.filePrefix || typeLabel}.${ext}`, { type: cleanType });
+                try {
+                    return await prepareImageForUpload(raw, typeLabel, opts);
+                } catch (err) {
+                    if (!firstValidationErr) firstValidationErr = err;
+                    lastErr = err;
+                }
+            }
+            throw firstValidationErr || lastErr || new Error("图片下载失败");
+        }
+
         // 按 TMDB 官方规范预处理图片（海报 2:3、背景图/剧照 16:9），避免上传后被压变形；
         // options.cropHalf 支持「取左半/右半」（横向拼图封面转单面海报），仅内存处理
         async function prepareImageForUpload(file, typeLabel, options) {
             const spec = TMDBH_IMAGE_SPECS[typeLabel];
             if (!spec) throw new Error(`未知图片类型：${typeLabel}`);
-            const inputMime = String(file.type || "").split(";")[0].trim().toLowerCase();
+            const inputMime = resolveImageMime(file);
             if (!["image/jpeg", "image/jpg", "image/png", "image/webp", "image/avif"].includes(inputMime)) {
                 throw new Error(`不支持的图片格式：${file.type || "未知"}（仅支持 JPG / PNG / WebP / AVIF）`);
             }
-            const bitmap = await createImageBitmap(file).catch(() => {
+            const normalizedMime = inputMime === "image/jpg" ? "image/jpeg" : inputMime;
+            const rawType = String(file && file.type || "").split(";")[0].trim().toLowerCase();
+            const decodeSource = rawType === normalizedMime ? file : new Blob([file], { type: normalizedMime });
+            const bitmap = await createImageBitmap(decodeSource).catch(() => {
                 throw new Error("图片解码失败，文件可能已损坏");
             });
             // 黑边裁切（TMDB-Import 同款思路）：剧照/背景图（16:9）默认去上下黑边再按规范裁切；
@@ -4841,7 +4968,7 @@
             if (trimX || trimY) {
                 notes.push(`已去黑边（上${trim.top} 下${trim.bottom} 左${trim.left} 右${trim.right} 像素）`);
             }
-            if (file.type !== spec.mime) {
+            if (normalizedMime !== spec.mime) {
                 notes.push(`已转换为 ${spec.mime === "image/png" ? "PNG" : "JPG"}`);
             }
             if (blob.size > 10 * 1024 * 1024) {
@@ -4989,24 +5116,20 @@
                 return;
             }
             setLoading("stills-fetch", true);
+            const cfg = configStore.get();
             let ok = 0;
             let failed = 0;
             for (const ep of targets) {
                 state.stillStatus.set(ep.episodeNumber, "抓取中…");
                 updateEpisodeRowUi(ep, episodeStatusText(ep), false);
                 try {
-                    const response = await tmdbhGmRequest({
-                        method: "GET",
-                        url: ep.stillUrl,
-                        headers: Object.assign({ "Accept": "image/jpeg,image/png,image/webp,image/*;q=0.8" }, tmdbhImageReferer(ep.stillUrl) ? { "Referer": tmdbhImageReferer(ep.stillUrl) } : {}),
-                        responseType: "blob",
-                        timeout: 30000
+                    const urls = [ep.stillUrl];
+                    if (ep.stillFallbackUrl) urls.push(ep.stillFallbackUrl);
+                    const prepared = await fetchAndPrepareImageWithFallback(urls, "still", {
+                        retries: cfg.stills.retries,
+                        trimBlackBars: cfg.stills.trimBlackBars,
+                        filePrefix: `still-${ep.episodeNumber}`
                     });
-                    if (response.status >= 400) throw new Error(`HTTP ${response.status}`);
-                    const blob = response.response;
-                    if (!blob || typeof blob !== "object") throw new Error("下载结果为空");
-                    const raw = new File([blob], `still-${ep.episodeNumber}.img`, { type: blob.type || "image/jpeg" });
-                    const prepared = await prepareImageForUpload(raw, "still");
                     stillFiles.set(ep.episodeNumber, prepared);
                     state.stillStatus.set(ep.episodeNumber, `✓ ${prepared.width}×${prepared.height}${prepared.notes.length ? `（${prepared.notes[0]}）` : ""}`);
                     ok += 1;
@@ -5902,6 +6025,7 @@
                     state.seasonOverride = season;
                     state.episodes = [];
                     state.epStatus = new Map();
+                    stillFiles.clear();
                     state.stillStatus = new Map();
                     state.epSelected = new Map();
                     state.finished = false;
@@ -5910,6 +6034,15 @@
                     refreshExistingEpisodes().then(() => renderBody());
                     toast(`已切换到第 ${season} 季，已有 ${state.existingNumbers.size} 集`, "ok");
                 }
+                return;
+            }
+            if (target.dataset.role === "stills-trim-black") {
+                configStore.update({ stills: { trimBlackBars: target.checked } });
+                const hadPrepared = stillFiles.size > 0 || state.stillStatus.size > 0;
+                stillFiles.clear();
+                state.stillStatus = new Map();
+                renderBody();
+                toast(`已${target.checked ? "开启" : "关闭"}剧照自动去黑边${hadPrepared ? "（已清空预处理状态，请重新抓取）" : ""}`);
                 return;
             }
             if (target.dataset.epCheck) {
@@ -5937,7 +6070,12 @@
             } else if (target.dataset.epOverview) {
                 applyToEpisode("epOverview", (ep) => { ep.overview = target.value.trim(); });
             } else if (target.dataset.epStill) {
-                applyToEpisode("epStill", (ep) => { ep.stillUrl = target.value.trim(); });
+                applyToEpisode("epStill", (ep) => {
+                    ep.stillUrl = target.value.trim();
+                    ep.stillFallbackUrl = "";
+                    stillFiles.delete(ep.episodeNumber);
+                    state.stillStatus.delete(ep.episodeNumber);
+                });
             } else if (target.dataset.epDate) {
                 const normalized = normalizeAirDate(target.value);
                 applyToEpisode("epDate", (ep) => {

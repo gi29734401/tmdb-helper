@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         TMDB 助手（续更维护版）
 // @namespace    https://github.com/gi29734401/tmdb-helper
-// @version      1.0.4
+// @version      1.0.5
 // @description  基于原「TMDB 助手 v1.0.2」（MIT 协议）分叉续更：在 themoviedb.org 提供轻量搜索浮层（豆瓣 / 百度百科 / IMDb / 粘贴文本）、海报直传、季编辑器批量单集（灵活排期 + 过滤词剔除重编号 + 平台抓分集 + 分集缩略图抓取/去黑边/裁切/直传）、图片上传页直传及剧集组管理。
 // @author       weige146 (原作者), gi29734401
 // @license      MIT
@@ -33,6 +33,13 @@
      *   分叉并继续维护（原仓库已移除油猴版，转向 tmdb-editor-skill）。
      *
      * 更新日志（续更维护版）：
+     * - v1.0.5：
+     *   1) 修复单集剧照上传（POST /image）全报 HTTP 500 的问题：经 TMDB 官方单集剧照页 kendoUpload
+     *      实测，TvEpisode 的 type 字段必须为 "backdrop" 而非 "still"（同步修复图片上传页手动选
+     *      「剧照」直传）。
+     *   2) 优化剧照上传状态与报错显示：优先解析 TMDB JSON 错误文案并支持悬停查看完整信息，成功状态
+     *      正常高亮绿色，已上传成功的集自动移出待传队列防止重传重复提交。
+     *   3) 修复「自动去黑边」勾选框文字被全局 input 宽度样式挤压成竖排换行的问题。
      * - v1.0.4：
      *   1) 爱奇艺分集剧照与专辑封面优先请求原生无缩放原图（_0_0.jpg 并升级 https://），解决剧照
      *      被 1248×702 档位卡在 1280×720 门槛下的问题；若个别老资源原图不可用，自动回退到
@@ -1258,12 +1265,12 @@
     }
 
     // 分集缩略图直传契约（与官方单集图片页 kendo Upload 一致）：
-    // multipart POST /image，media_id = 单集 bson_id，media_type = TvEpisode，type = still
+    // multipart POST /image，media_id = 单集 bson_id，media_type = TvEpisode，type = backdrop（注意：官方实测不是 still）
     function buildStillUploadFields(bsonId) {
         return {
             media_id: String(bsonId || ""),
             media_type: "TvEpisode",
-            type: "still",
+            type: "backdrop",
             translate: "false"
         };
     }
@@ -3811,7 +3818,7 @@
                                 <td><input class="tmdbh-cell cell-date" data-ep-date="${ep.episodeNumber}" value="${tmdbhEscAttr(ep.airDate)}" placeholder="YYYY-MM-DD"></td>
                                 <td><input class="tmdbh-cell cell-runtime" data-ep-runtime="${ep.episodeNumber}" type="number" min="0" value="${ep.runtime || ""}"></td>
                                 <td><input class="tmdbh-cell cell-overview" data-ep-overview="${ep.episodeNumber}" value="${tmdbhEscAttr(overviewLine)}" title="${tmdbhEscAttr(ep.overview)}" placeholder="（无简介）"></td>
-                                <td><input class="tmdbh-cell cell-still" data-ep-still="${ep.episodeNumber}" value="${tmdbhEscAttr(ep.stillUrl || "")}" placeholder="图片直链（可选）" title="分集缩略图（剧照）图片直链；提交缩略图时按 TMDB 官方规范 16:9 ≥1280×720 自动裁切">${stillStatus ? `<div class="tmdbh-epstatus ${stillStatus.startsWith("✗") ? "err" : stillStatus === "✓" ? "ok" : ""}" style="margin-top:2px;">${tmdbhEsc(stillStatus)}</div>` : ""}</td>
+                                <td><input class="tmdbh-cell cell-still" data-ep-still="${ep.episodeNumber}" value="${tmdbhEscAttr(ep.stillUrl || "")}" placeholder="图片直链（可选）" title="分集缩略图（剧照）图片直链；提交缩略图时按 TMDB 官方规范 16:9 ≥1280×720 自动裁切">${stillStatus ? `<div class="tmdbh-epstatus ${stillStatus.startsWith("✗") ? "err" : stillStatus.startsWith("✓") ? "ok" : ""}" style="margin-top:2px;" title="${tmdbhEscAttr(stillStatus)}">${tmdbhEsc(stillStatus)}</div>` : ""}</td>
                                 <td class="ep-status tmdbh-epstatus ${statusClass}" data-ep-status="${ep.episodeNumber}" style="white-space:nowrap;">${tmdbhEsc(status)}</td>
                             </tr>`;
                         }).join("")}
@@ -3918,9 +3925,9 @@
                             <button class="tmdbh-btn ${isLoading("stills-fetch") ? "loading" : ""}" data-action="stills-fetch" ${rows.some((ep) => ep.stillUrl) && !isLoading("stills-fetch") ? "" : "disabled"} title="把表格里填了 URL 的缩略图抓取到本地并按规范预处理">⬇ 抓取并预处理（${rows.filter((ep) => ep.stillUrl).length}）</button>
                             <button class="tmdbh-btn ${isLoading("stills-submit") ? "loading" : ""}" data-action="stills-submit" ${!isLoading("stills-submit") ? "" : "disabled"} title="把已就绪的缩略图直传到 TMDB（POST /image，TvEpisode/still）">⬆ 上传已就绪缩略图</button>
                             <a class="tmdbh-btn" href="${tmdbhEscAttr(episodeStillsPageUrl(pageContext.tvId, effectiveSeason(), 1))}" target="_blank" title="官方单集剧照页（可查看上传结果）">官方剧照页示例</a>
-                            <label style="display:inline-flex;align-items:center;gap:4px;font-size:12px;color:var(--tmdbh-muted);cursor:pointer;user-select:none;margin-left:4px;" title="关闭后跳过黑边检测，可避免暗场剧照边缘（如黑色头发/衣物）被误裁">
-                                <input type="checkbox" data-role="stills-trim-black" ${cfg.stills.trimBlackBars ? "checked" : ""}>
-                                自动去黑边
+                            <label style="display:inline-flex;align-items:center;gap:6px;font-size:12px;color:var(--tmdbh-muted);cursor:pointer;user-select:none;white-space:nowrap;flex:0 0 auto;align-self:center;margin:0 0 0 4px;" title="关闭后跳过黑边检测，可避免暗场剧照边缘（如黑色头发/衣物）被误裁">
+                                <input type="checkbox" data-role="stills-trim-black" style="width:auto;margin:0;accent-color:var(--tmdbh-accent);flex:0 0 auto;" ${cfg.stills.trimBlackBars ? "checked" : ""}>
+                                <span>自动去黑边</span>
                             </label>
                         </div>
                         <div class="tmdbh-hint">流程：表格里给需要的集填图片直链 → 「抓取并预处理」（低分辨率会明确报错，禁止放大）→ 「上传已就绪缩略图」。新提交的分集需先「提交分集」拿到集 ID 后才能上传。</div>
@@ -5093,7 +5100,8 @@
             setLoading("manual-upload", true);
             try {
                 const prepared = await prepareImageForUpload(state.manualImage.file, typeLabel);
-                const data = await uploadPosterFile(prepared.file, Object.assign({}, config, { type: typeLabel }));
+                const uploadType = typeLabel === "still" ? "backdrop" : typeLabel;
+                const data = await uploadPosterFile(prepared.file, Object.assign({}, config, { type: uploadType }));
                 const mounted = data && data.html ? mountUploadedImageCard(data.html, config) : false;
                 state.posterUploaded = true;
                 const notesText = prepared.notes.length ? `（${prepared.notes.join("；")}）` : "";
@@ -5157,11 +5165,26 @@
                 body: formData
             });
             const text = await response.text();
-            const result = parseEpisodeMutationResult(response, text);
-            if (result && result.success !== true && !result.id && !result.failure) {
-                /* 官方成功响应带 success:true；其余情况交由 parseEpisodeMutationResult 把关 */
+            if (response.status === 401 || response.status === 403) {
+                const err = new Error(`未登录或无权限（HTTP ${response.status}）`);
+                err.auth = true;
+                throw err;
             }
-            return result;
+            let data = null;
+            try {
+                data = JSON.parse(text);
+            } catch (err) {
+                const parseErr = new Error(`响应异常（HTTP ${response.status}，非 JSON），可能已退出登录`);
+                if (response.ok) parseErr.auth = true;
+                throw parseErr;
+            }
+            if (data && data.failure) {
+                const errors = Array.isArray(data.failure.errors) ? data.failure.errors.join("；") : JSON.stringify(data.failure);
+                throw new Error(`HTTP ${response.status}：${String(errors).slice(0, 200)}`);
+            }
+            if (!response.ok) throw new Error(`HTTP ${response.status} ${text.slice(0, 200)}`);
+            if (!data || data.success !== true) throw new Error("TMDB 未确认上传成功（响应缺少 success 标记）");
+            return data;
         }
 
         async function submitStills() {
@@ -5182,17 +5205,20 @@
                 renderBody();
                 try {
                     await uploadEpisodeStill(ep.episodeNumber, stillFiles.get(ep.episodeNumber), cfg.stills.delayMs);
+                    stillFiles.delete(ep.episodeNumber);
                     state.stillStatus.set(ep.episodeNumber, "✓ 已上传");
                     ok += 1;
                 } catch (err) {
                     const message = err && err.auth ? `${err.message}（请先登录 TMDB）` : String(err.message || err);
-                    state.stillStatus.set(ep.episodeNumber, `✗ ${message.slice(0, 80)}`);
+                    state.stillStatus.set(ep.episodeNumber, `✗ ${message.slice(0, 180)}`);
                     failed += 1;
                     if (err && err.auth) break;
                 }
+                renderBody();
                 await tmdbhSleep(Math.max(200, cfg.stills.delayMs));
             }
             setLoading("stills-submit", false);
+            renderBody();
             toast(`缩略图上传完成：成功 ${ok}，失败 ${failed}${ok ? "；可点「官方剧照页示例」核对" : ""}`, failed ? "err" : "ok");
         }
 

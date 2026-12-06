@@ -18,6 +18,11 @@
 
 ## 更新日志
 
+### v1.0.9
+- **新增「⬆ 写入英文名」一键提交**（季编辑器平台信息卡 & 全局搜索来源条目卡双入口，剧集与电影均支持）：
+  - 同源读取 `/{type}/{id}/edit?translate=true&language=en-US` 下的 `#primary_facts_form` 与 `authenticity_token`，完整保留原名、简介、状态及所有多选/Kendo MultiSelect 字段；
+  - 写入前弹出可编辑确认框（若 TMDB 已有 `en-US` 英文名会明确警示防误覆盖），按官方 `$.ajax` 契约提交 `POST /{type}/{id}-{slug}/remote/primary_facts?language=en-US`。
+
 ### v1.0.8
 - **新增全局「流媒体」数据源页签**（支持 **新增电影**、**新增剧集** 及全站任意页面）：
   - 直接粘贴爱奇艺 / `iq.com` / 腾讯视频 / `wetv.vip` / 优酷 / `youku.tv` / B站 / `bilibili.tv` / 芒果TV / 红果短剧链接，采用 `metaOnly` 快速模式提取电影与剧集完整信息（标题、官方英文名、上映/首播日、片长、集数、类型、地区、导演、主演、简介、高清原图海报），电影无分集也能正常抓取。

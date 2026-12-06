@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         TMDB 助手（续更维护版）
 // @namespace    https://github.com/gi29734401/tmdb-helper
-// @version      1.0.8
+// @version      1.0.9
 // @description  基于原「TMDB 助手 v1.0.2」（MIT 协议）分叉续更：在 themoviedb.org 提供轻量搜索浮层（豆瓣 / 百度百科 / IMDb / 粘贴文本）、海报直传、季编辑器批量单集（灵活排期 + 过滤词剔除重编号 + 平台抓分集 + 分集缩略图抓取/去黑边/裁切/直传）、图片上传页直传及剧集组管理。
 // @author       weige146 (原作者), gi29734401
 // @license      MIT
@@ -33,6 +33,12 @@
      *   分叉并继续维护（原仓库已移除油猴版，转向 tmdb-editor-skill）。
      *
      * 更新日志（续更维护版）：
+     * - v1.0.9：
+     *   1) 新增「⬆ 写入英文名」一键提交功能（季编辑器平台信息卡 + 全局搜索来源条目卡双入口，
+     *      支持剧集与电影）：同源读取 /{type}/{id}/edit?translate=true&language=en-US 的
+     *      #primary_facts_form（保留原名、简介、状态及所有多选/Kendo MultiSelect 字段），
+     *      写入前弹窗可确认与微调（已有英文名时明确警示防误覆盖），按官方 $.ajax 契约提交
+     *      POST /{type}/{id}-{slug}/remote/primary_facts?language=en-US。
      * - v1.0.8：
      *   1) 全局搜索浮层（含「新增电影」「新增剧集」及详情/编辑/图片页）新增「流媒体」数据源页签：
      *      - 粘贴任意支持平台链接（爱奇艺 / iq.com / 腾讯 / WeTV / 优酷 / youku.tv / B站 / bilibili.tv /
@@ -1275,6 +1281,83 @@
 
 
     // src/episodes.js —— 季编辑器内部接口客户端 + 分集缩略图上传契约（纯 payload 构建供测试切片）
+    function extractPrimaryFactsPostUrl(html, finalUrl) {
+        const text = String(html || "");
+        const ajaxMatch = text.match(/url:\s*['"]([^'"]*\/remote\/primary_facts[^'"]*)['"]/);
+        if (ajaxMatch && ajaxMatch[1]) return ajaxMatch[1];
+        try {
+            const parsed = new URL(String(finalUrl || ""), "https://www.themoviedb.org");
+            const path = parsed.pathname.replace(/\/edit\/?$/, "/remote/primary_facts");
+            return `${path}?language=en-US`;
+        } catch (err) {
+            return "";
+        }
+    }
+
+    function parseJsStringOrNumArray(rawList) {
+        const text = String(rawList || "").trim();
+        if (!text) return [];
+        const items = [];
+        const tokenRe = /'([^'\\]*(?:\\.[^'\\]*)*)'|"([^"\\]*(?:\\.[^"\\]*)*)"|(\d+(?:\.\d+)?)/g;
+        let m;
+        while ((m = tokenRe.exec(text)) !== null) {
+            const val = m[1] !== undefined ? m[1] : (m[2] !== undefined ? m[2] : m[3]);
+            if (val !== undefined && String(val).trim() !== "") items.push(String(val).trim());
+        }
+        return items;
+    }
+
+    // 兜底还原 Kendo MultiSelect 通过内联脚本初始化的 value: [...]（避免未选中的空 <select multiple> 误清空原值）
+    function extractKendoMultiSelectValues(html, fieldId) {
+        const text = String(html || "");
+        const id = String(fieldId || "").trim();
+        if (!text || !id) return [];
+        const esc = id.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+        const directRe = new RegExp(`\\$\\(\\s*['"]#${esc}['"]\\s*\\)\\.data\\(\\s*['"]kendoMultiSelect['"]\\s*\\)\\.value\\(\\s*\\[([^\\]]*)\\]\\s*\\)`);
+        const direct = text.match(directRe);
+        if (direct) return parseJsStringOrNumArray(direct[1]);
+        const initRe = new RegExp(`\\$\\(\\s*['"]#${esc}['"]\\s*\\)\\.kendoMultiSelect\\s*\\(\\{([\\s\\S]{0,1200}?)\\}\\)`);
+        const init = text.match(initRe);
+        if (init) {
+            const valMatch = init[1].match(/(?:^|[,{\s])value\s*:\s*\[([^\]]*)\]/);
+            if (valMatch) return parseJsStringOrNumArray(valMatch[1]);
+        }
+        return [];
+    }
+
+    // 等价 jQuery $('#primary_facts_form').serialize()，并仅替换指定的翻译标题字段（en_US_name / en_US_title）
+    function buildPrimaryFactsParams(form, html, fieldName, newValue) {
+        const params = new URLSearchParams();
+        const elements = Array.from((form && form.elements) || []);
+        let replaced = false;
+        for (const el of elements) {
+            if (!el || !el.name || el.disabled) continue;
+            const type = String(el.type || "").toLowerCase();
+            if (type === "submit" || type === "button" || type === "reset" || type === "file") continue;
+            if (el.name === fieldName) {
+                params.append(fieldName, String(newValue ?? ""));
+                replaced = true;
+                continue;
+            }
+            if (type === "checkbox" || type === "radio") {
+                if (el.checked) params.append(el.name, el.value);
+                continue;
+            }
+            if (type === "select-multiple") {
+                const selected = Array.from(el.options || [])
+                    .filter((opt) => opt.selected && !opt.disabled)
+                    .map((opt) => opt.value)
+                    .filter((v) => v !== "");
+                const values = selected.length ? selected : extractKendoMultiSelectValues(html, el.id);
+                for (const v of values) params.append(el.name, v);
+                continue;
+            }
+            params.append(el.name, el.value);
+        }
+        if (!replaced) params.append(fieldName, String(newValue ?? ""));
+        return params;
+    }
+
     function seasonEpisodesUrl(tvId, seasonNumber) {
         return `/tv/${Number(tvId)}/season/${Number(seasonNumber)}/remote/episodes`;
     }
@@ -4130,6 +4213,7 @@
                     <button class="tmdbh-btn compact" data-action="copy-field" data-copy="title" title="复制中文名称">⧉ 名称</button>
                     ${rec.originalTitle && rec.originalTitle !== rec.title ? `<button class="tmdbh-btn compact" data-action="copy-field" data-copy="originalTitle" title="复制原始标题">⧉ 原名</button>` : ""}
                     ${rec.englishTitle ? `<button class="tmdbh-btn compact" data-action="copy-field" data-copy="englishTitle" title="${tmdbhEscAttr(rec.englishTitleRaw ? `复制英文名（官方原值：${rec.englishTitleRaw}）` : "复制官方英文名，用于 TMDB English (en-US)")}">⧉ 英文名</button>` : ""}
+                    ${rec.englishTitle && resolveCurrentEntryTarget() ? `<button class="tmdbh-btn compact ${isLoading("record-en-submit") ? "loading" : ""}" data-action="record-en-submit" ${isLoading("record-en-submit") ? "disabled" : ""} title="写入当前词条的 English (en-US) 翻译标题（不改原名，提交前可确认/编辑）">⬆ 写入英文名</button>` : ""}
                     <button class="tmdbh-btn compact" data-action="copy-field" data-copy="date" title="复制上映/首播日期">⧉ 日期</button>
                     ${rec.overview ? `<button class="tmdbh-btn compact" data-action="copy-field" data-copy="overview" title="复制简介全文">⧉ 简介</button>` : ""}
                     ${posterBtn}
@@ -4379,6 +4463,7 @@
                                     ${state.siteMeta.englishTitle ? `<small style="color:var(--tmdbh-accent);font-weight:600;" title="${tmdbhEscAttr(state.siteMeta.englishTitleRaw ? `官方原值：${state.siteMeta.englishTitleRaw}（已转为 TMDB 推荐 Title Case）` : "国际站官方英文名")}">EN: ${tmdbhEsc(state.siteMeta.englishTitle)}</small>` : ""}
                                     <small>${tmdbhEsc(state.siteMeta.platform)}${state.siteMeta.episodeCnt ? ` · ${state.siteMeta.episodeCnt} 集` : ""}${state.siteMeta.overview ? ` · ${tmdbhEsc(tmdbhTruncate(state.siteMeta.overview, 60))}` : ""}</small>
                                     ${state.siteMeta.englishTitle ? `<button type="button" class="tmdbh-btn compact" data-action="site-en-copy" title="复制英文名用于 TMDB English (en-US) 翻译">⧉ 复制英文名</button>` : ""}
+                                    ${state.siteMeta.englishTitle && resolveCurrentEntryTarget() ? `<button type="button" class="tmdbh-btn compact ${isLoading("site-en-submit") ? "loading" : ""}" data-action="site-en-submit" ${isLoading("site-en-submit") ? "disabled" : ""} title="写入当前词条的 English (en-US) 翻译标题（不改原名，提交前可确认/编辑）">⬆ 写入英文名</button>` : ""}
                                     ${state.siteMeta.cover ? `<button type="button" class="tmdbh-btn compact" data-action="site-cover-copy">⧉ 复制直链</button>` : ""}
                                     ${state.siteMeta.cover && pageContext.tvId != null ? `<button type="button" class="tmdbh-btn compact ${isLoading("cover-upload") ? "loading" : ""}" data-action="site-cover-upload" ${isLoading("cover-upload") ? "disabled" : ""} title="下载封面 → 按 TMDB 规范处理 → 直传为本季海报">⬆ 上传为季海报</button>` : ""}
                                     ${state.siteMeta.cover && pageContext.tvId != null ? `<button type="button" class="tmdbh-btn compact ${isLoading("series-cover-upload") ? "loading" : ""}" data-action="site-cover-upload-series" ${isLoading("series-cover-upload") ? "disabled" : ""} title="下载封面 → 按 TMDB 规范处理 → 直传为剧集主词条海报">⬆ 上传为词条海报</button>` : ""}
@@ -5103,6 +5188,124 @@
                 toast(`${label}已直传（${prepared.width}×${prepared.height}${prepared.notes.length ? `，${prepared.notes[0]}` : ""}），官方${isSeries ? "剧集" : "季"}图片页刷新可见`, "ok");
             } catch (err) {
                 toast(`上传${label}失败：${err.message}`, "err");
+            } finally {
+                setLoading(loadingKey, false);
+            }
+        }
+
+        // —— 当前 TMDB 主词条定位与一键写入 English (en-US) 翻译标题 ——
+        function resolveCurrentEntryTarget() {
+            if (pageContext.mediaType === "tv") {
+                const id = Number(pageContext.tvId || pageContext.id || 0);
+                return id > 0 ? { mediaType: "tv", id, label: "剧集" } : null;
+            }
+            if (pageContext.mediaType === "movie") {
+                const id = Number(pageContext.id || 0);
+                return id > 0 ? { mediaType: "movie", id, label: "电影" } : null;
+            }
+            return null;
+        }
+
+        async function submitEnglishTitleToTmdb(suggestedTitle, loadingKey) {
+            const target = resolveCurrentEntryTarget();
+            if (!target) {
+                toast("当前页面没有已创建的 TMDB 词条 ID（新建页请先点「⧉ 英文名」复制）", "err");
+                return;
+            }
+            const defaultTitle = String(suggestedTitle || "").trim();
+            if (!defaultTitle) {
+                toast("没有可写入的英文名", "err");
+                return;
+            }
+            setLoading(loadingKey, true);
+            try {
+                const editUrl = `/${target.mediaType}/${target.id}/edit?translate=true&language=en-US`;
+                const editResp = await fetch(editUrl, { credentials: "same-origin" });
+                if (editResp.status === 401 || editResp.status === 403) {
+                    throw new Error(`未登录或无编辑权限（HTTP ${editResp.status}）`);
+                }
+                if (!editResp.ok) {
+                    throw new Error(`读取官方 en-US 编辑页失败（HTTP ${editResp.status}）`);
+                }
+                const html = await editResp.text();
+                const doc = new DOMParser().parseFromString(html, "text/html");
+                const form = doc.getElementById("primary_facts_form");
+                if (!form) {
+                    throw new Error("未找到 #primary_facts_form（可能已退出登录或触发安全验证）");
+                }
+                const nameField = form.querySelector('input[name="en_US_name"], input[name="en_US_title"]');
+                if (!nameField) {
+                    throw new Error("未在表单中找到 en_US_name / en_US_title 字段（TMDB 页面结构可能已变化）");
+                }
+                const origField = form.querySelector('input[name="original_name"], input[name="original_title"]');
+                const originalName = origField ? String(origField.value || "").trim() : "";
+                const currentVal = String(nameField.value || "").trim();
+                const postUrl = extractPrimaryFactsPostUrl(html, editResp.url);
+                if (!postUrl) {
+                    throw new Error("未能解析 primary_facts 提交地址");
+                }
+                const promptLines = [
+                    `将写入 TMDB ${target.label} #${target.id} 的 English (en-US) 翻译标题：`,
+                    originalName ? `原名（保持不变）：${originalName}` : "",
+                    currentVal
+                        ? `当前已有 en-US 英文名：${currentVal}（⚠ 点确定将覆盖！）`
+                        : "当前 en-US 英文名：（空）",
+                    "",
+                    "可直接微调后点确定提交，点取消放弃："
+                ].filter((line, idx, arr) => line !== "" || (idx > 0 && arr[idx - 1] !== ""));
+                const input = window.prompt(promptLines.join("\n"), defaultTitle);
+                if (input === null) return;
+                const finalTitle = String(input).trim();
+                if (!finalTitle) {
+                    toast("英文名不能为空，已取消提交", "err");
+                    return;
+                }
+                if (finalTitle === currentVal) {
+                    toast(`TMDB 当前 en-US 英文名已是「${finalTitle}」，无需重复提交`, "ok");
+                    return;
+                }
+                const params = buildPrimaryFactsParams(form, html, nameField.name, finalTitle);
+                if (!params.get("authenticity_token")) {
+                    throw new Error("表单缺少 authenticity_token，已中止提交（请确认已登录 TMDB）");
+                }
+                const postResp = await fetch(postUrl, {
+                    method: "POST",
+                    credentials: "same-origin",
+                    headers: {
+                        "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8",
+                        "X-Requested-With": "XMLHttpRequest",
+                        "Accept": "application/json, text/javascript, */*; q=0.01"
+                    },
+                    body: params.toString()
+                });
+                const text = await postResp.text();
+                if (postResp.status === 401 || postResp.status === 403) {
+                    throw new Error(`未登录或无权限（HTTP ${postResp.status}）`);
+                }
+                let data = null;
+                try {
+                    data = JSON.parse(text);
+                } catch (err) {
+                    throw new Error(`响应异常（HTTP ${postResp.status}，非 JSON），可能已退出登录`);
+                }
+                if (data && data.failure) {
+                    const errors = Array.isArray(data.failure.errors)
+                        ? data.failure.errors.join("；")
+                        : (data.failure.message || JSON.stringify(data.failure));
+                    throw new Error(`TMDB 拒绝：${String(errors).slice(0, 200)}`);
+                }
+                if (data && data.error) {
+                    throw new Error(`TMDB 返回错误：${String(data.error).slice(0, 200)}`);
+                }
+                if (!postResp.ok) {
+                    throw new Error(`HTTP ${postResp.status} ${text.slice(0, 180)}`);
+                }
+                if (data && data.success === false) {
+                    throw new Error(String(data.message || "TMDB 未确认保存成功"));
+                }
+                toast(`已写入 English (en-US) 英文名：${finalTitle}（原名未改，词条页刷新可见）`, "ok");
+            } catch (err) {
+                toast(`写入英文名失败：${err.message}`, "err");
             } finally {
                 setLoading(loadingKey, false);
             }
@@ -6295,6 +6498,8 @@
                     location.reload();
                 } else if (action === "record-poster-upload") {
                     await uploadRecordPoster();
+                } else if (action === "record-en-submit") {
+                    await submitEnglishTitleToTmdb(state.record && state.record.englishTitle, "record-en-submit");
                 } else if (action === "baike-episodes") {
                     await fetchRecordBaikeEpisodes();
                 } else if (action === "baike-eps-copy") {
@@ -6424,6 +6629,8 @@
                     if (!en) return;
                     await tmdbhCopyText(en);
                     toast(`已复制英文名：${en}`, "ok");
+                } else if (action === "site-en-submit") {
+                    await submitEnglishTitleToTmdb(state.siteMeta && state.siteMeta.englishTitle, "site-en-submit");
                 } else if (action === "site-cover-copy") {
                     const cover = state.siteMeta && state.siteMeta.cover;
                     if (!cover) return;

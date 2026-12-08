@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         TMDB 助手（续更维护版）
 // @namespace    https://github.com/gi29734401/tmdb-helper
-// @version      1.0.9
+// @version      1.0.10
 // @description  基于原「TMDB 助手 v1.0.2」（MIT 协议）分叉续更：在 themoviedb.org 提供轻量搜索浮层（豆瓣 / 百度百科 / IMDb / 粘贴文本）、海报直传、季编辑器批量单集（灵活排期 + 过滤词剔除重编号 + 平台抓分集 + 分集缩略图抓取/去黑边/裁切/直传）、图片上传页直传及剧集组管理。
 // @author       weige146 (原作者), gi29734401
 // @license      MIT
@@ -33,6 +33,14 @@
      *   分叉并继续维护（原仓库已移除油猴版，转向 tmdb-editor-skill）。
      *
      * 更新日志（续更维护版）：
+     * - v1.0.10：
+     *   1) 修复悬浮球在开关 F12 控制台、缩放页面或调整窗口宽度后偏离边缘飘到画面中间的问题：
+     *      - 拖拽位置改按距最近边缘（左 / 右）的相对距离（panel.edge + panel.offset）保存，并以
+     *        CSS position: fixed 的 left / right 锚定对应边缘；
+     *      - 新增 window resize 监听，窗口大小或缩放变化时自动贴边跟随并将坐标钳制在可视区域内
+     *        （不覆盖已保存的原始偏移量）；
+     *      - 拖拽限制仅响应鼠标左键，避免右键复制 tmdbid 时误拖；旧版误存的非左缘绝对 x 坐标自动
+     *        回正到默认右边缘（保留纵向高度 y，原贴近左侧的保留左停靠）。
      * - v1.0.9：
      *   1) 新增「⬆ 写入英文名」一键提交功能（季编辑器平台信息卡 + 全局搜索来源条目卡双入口，
      *      支持剧集与电影）：同源读取 /{type}/{id}/edit?translate=true&language=en-US 的
@@ -145,7 +153,7 @@
         filters: { words: "PV,预告,花絮,特典,NCOP,NCED,CM,菜单,Menu,Special" },
         episodes: { delayMs: 1000, retries: 1 },
         stills: { delayMs: 1500, retries: 1, trimBlackBars: true },
-        panel: { x: null, y: null }
+        panel: { x: null, y: null, edge: null, offset: null }
     });
 
     function tmdbhClampInt(value, min, max, fallback) {
@@ -188,7 +196,64 @@
         merged.stills.trimBlackBars = merged.stills.trimBlackBars !== false;
         merged.panel.x = tmdbhNumOrNull(merged.panel.x);
         merged.panel.y = tmdbhNumOrNull(merged.panel.y);
+        merged.panel.edge = merged.panel.edge === "left" || merged.panel.edge === "right" ? merged.panel.edge : null;
+        merged.panel.offset = tmdbhNumOrNull(merged.panel.offset);
+        if (merged.panel.offset !== null && merged.panel.offset < 0) merged.panel.offset = 0;
         return merged;
+    }
+
+    const TMDBH_BALL_DEFAULT_SIZE = 54;
+    const TMDBH_BALL_DEFAULT_OFFSET = 22;
+    const TMDBH_BALL_MARGIN = 4;
+
+    function tmdbhViewportSize() {
+        const docEl = typeof document !== "undefined" ? document.documentElement : null;
+        return {
+            w: (docEl && docEl.clientWidth) || (typeof window !== "undefined" ? window.innerWidth : 0) || 0,
+            h: (docEl && docEl.clientHeight) || (typeof window !== "undefined" ? window.innerHeight : 0) || 0
+        };
+    }
+
+    // 计算悬浮球相对于最近水平边缘（left / right）的锚点偏移量
+    function tmdbhComputeBallAnchor(left, top, viewportW, viewportH, ballW = TMDBH_BALL_DEFAULT_SIZE, ballH = TMDBH_BALL_DEFAULT_SIZE) {
+        const bw = ballW > 0 ? ballW : TMDBH_BALL_DEFAULT_SIZE;
+        const bh = ballH > 0 ? ballH : TMDBH_BALL_DEFAULT_SIZE;
+        const vw = Math.max(bw + TMDBH_BALL_MARGIN * 2, Number(viewportW) || 0);
+        const vh = Math.max(bh + TMDBH_BALL_MARGIN * 2, Number(viewportH) || 0);
+        const maxX = Math.max(TMDBH_BALL_MARGIN, vw - bw - TMDBH_BALL_MARGIN);
+        const maxY = Math.max(TMDBH_BALL_MARGIN, vh - bh - TMDBH_BALL_MARGIN);
+        const safeLeft = Math.max(TMDBH_BALL_MARGIN, Math.min(maxX, Math.round(Number(left) || 0)));
+        const safeTop = Math.max(TMDBH_BALL_MARGIN, Math.min(maxY, Math.round(Number(top) || 0)));
+        const distLeft = safeLeft;
+        const distRight = Math.max(TMDBH_BALL_MARGIN, Math.round(vw - bw - safeLeft));
+        const edge = distLeft <= distRight ? "left" : "right";
+        const offset = edge === "left" ? distLeft : distRight;
+        return { edge, offset, y: safeTop };
+    }
+
+    // 根据配置与当前视口解析悬浮球最终定位（含旧版绝对 x 坐标兼容与可视区钳制）
+    function tmdbhResolveBallPosition(panel, viewportW, viewportH, ballW = TMDBH_BALL_DEFAULT_SIZE, ballH = TMDBH_BALL_DEFAULT_SIZE) {
+        const bw = ballW > 0 ? ballW : TMDBH_BALL_DEFAULT_SIZE;
+        const bh = ballH > 0 ? ballH : TMDBH_BALL_DEFAULT_SIZE;
+        const vw = Math.max(bw + TMDBH_BALL_MARGIN * 2, Number(viewportW) || 0);
+        const vh = Math.max(bh + TMDBH_BALL_MARGIN * 2, Number(viewportH) || 0);
+        const maxOffset = Math.max(TMDBH_BALL_MARGIN, vw - bw - TMDBH_BALL_MARGIN);
+        const maxY = Math.max(TMDBH_BALL_MARGIN, vh - bh - TMDBH_BALL_MARGIN);
+        const p = panel && typeof panel === "object" ? panel : {};
+        let edge = "right";
+        let rawOffset = TMDBH_BALL_DEFAULT_OFFSET;
+        if ((p.edge === "left" || p.edge === "right") && Number.isFinite(p.offset)) {
+            edge = p.edge;
+            rawOffset = p.offset;
+        } else if (Number.isFinite(p.x) && p.x <= 120) {
+            // 兼容旧版仅存绝对 left 的配置：明显贴近左侧的保留左停靠；其余（多为窄窗/F12 下误存）回正到默认右边缘
+            edge = "left";
+            rawOffset = p.x;
+        }
+        const offset = Math.max(TMDBH_BALL_MARGIN, Math.min(maxOffset, Math.round(rawOffset)));
+        const rawY = Number.isFinite(p.y) ? p.y : Math.round(vh * 0.3);
+        const top = Math.max(TMDBH_BALL_MARGIN, Math.min(maxY, Math.round(rawY)));
+        return { edge, offset, top };
     }
 
     class TmdbhConfigStore {
@@ -4039,10 +4104,16 @@
 
         function restoreBallPosition() {
             const config = configStore.get();
-            const x = Number.isFinite(config.panel.x) ? config.panel.x : window.innerWidth - 76;
-            const y = Number.isFinite(config.panel.y) ? config.panel.y : Math.round(window.innerHeight * 0.3);
-            ball.style.left = `${Math.max(4, Math.min(window.innerWidth - 60, x))}px`;
-            ball.style.top = `${Math.max(4, Math.min(window.innerHeight - 60, y))}px`;
+            const vp = tmdbhViewportSize();
+            const pos = tmdbhResolveBallPosition(config.panel, vp.w, vp.h, ball.offsetWidth, ball.offsetHeight);
+            if (pos.edge === "left") {
+                ball.style.left = `${pos.offset}px`;
+                ball.style.right = "auto";
+            } else {
+                ball.style.left = "auto";
+                ball.style.right = `${pos.offset}px`;
+            }
+            ball.style.top = `${pos.top}px`;
         }
 
         function setOpen(next) {
@@ -6290,6 +6361,7 @@
         function makeDraggable(handle, getTarget, onStart, onEnd) {
             let drag = null;
             handle.addEventListener("mousedown", (event) => {
+                if (event.button !== 0) return;
                 if (event.target.closest("button, a, input, select, textarea")) return;
                 const target = getTarget();
                 drag = {
@@ -6306,16 +6378,18 @@
                 const target = getTarget();
                 const dx = event.clientX - drag.startX;
                 const dy = event.clientY - drag.startY;
-                if (!drag.moved && Math.abs(dx) + Math.abs(dy) <= 3) return;
+                if (!drag.moved && Math.abs(dx) + Math.abs(dy) <= 5) return;
                 drag.moved = true;
                 if (onStart && !drag.started) {
                     drag.started = true;
                     onStart();
                 }
-                const maxX = Math.max(4, window.innerWidth - target.offsetWidth - 4);
-                const maxY = Math.max(4, window.innerHeight - target.offsetHeight - 4);
-                target.style.left = `${Math.max(4, Math.min(maxX, drag.originX + dx))}px`;
-                target.style.top = `${Math.max(4, Math.min(maxY, drag.originY + dy))}px`;
+                const vp = tmdbhViewportSize();
+                const maxX = Math.max(TMDBH_BALL_MARGIN, vp.w - (target.offsetWidth || TMDBH_BALL_DEFAULT_SIZE) - TMDBH_BALL_MARGIN);
+                const maxY = Math.max(TMDBH_BALL_MARGIN, vp.h - (target.offsetHeight || TMDBH_BALL_DEFAULT_SIZE) - TMDBH_BALL_MARGIN);
+                target.style.right = "auto";
+                target.style.left = `${Math.max(TMDBH_BALL_MARGIN, Math.min(maxX, drag.originX + dx))}px`;
+                target.style.top = `${Math.max(TMDBH_BALL_MARGIN, Math.min(maxY, drag.originY + dy))}px`;
             });
             window.addEventListener("mouseup", () => {
                 if (drag && drag.moved && onEnd) onEnd();
@@ -6330,7 +6404,10 @@
             null,
             () => {
                 suppressBallClick = true;
-                configStore.update({ panel: { x: ball.offsetLeft, y: ball.offsetTop } });
+                const vp = tmdbhViewportSize();
+                const anchor = tmdbhComputeBallAnchor(ball.offsetLeft, ball.offsetTop, vp.w, vp.h, ball.offsetWidth, ball.offsetHeight);
+                configStore.update({ panel: { x: null, y: anchor.y, edge: anchor.edge, offset: anchor.offset } });
+                restoreBallPosition();
             }
         );
         ball.addEventListener("click", () => {
@@ -6951,6 +7028,7 @@
 
         applyTheme();
         restoreBallPosition();
+        window.addEventListener("resize", restoreBallPosition);
         restorePersistedPanelState();
         render();
         // 只点击才显示：刷新/跳转后浮层保持收起，绝不自动弹出（Alt+T 隐藏悬浮球的状态仍保留）

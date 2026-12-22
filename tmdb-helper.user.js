@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         TMDB 助手（续更维护版）
 // @namespace    https://github.com/gi29734401/tmdb-helper
-// @version      1.0.11
+// @version      1.0.12
 // @description  基于原「TMDB 助手 v1.0.2」（MIT 协议）分叉续更：在 themoviedb.org 提供轻量搜索浮层（豆瓣 / 百度百科 / IMDb / 粘贴文本）、海报直传、季编辑器批量单集（灵活排期 + 过滤词剔除重编号 + 平台抓分集 + 分集缩略图抓取/去黑边/裁切/直传）、图片上传页直传及剧集组管理。
 // @author       weige146 (原作者), gi29734401
 // @license      MIT
@@ -33,6 +33,18 @@
      *   分叉并继续维护（原仓库已移除油猴版，转向 tmdb-editor-skill）。
      *
      * 更新日志（续更维护版）：
+     * - v1.0.12：
+     *   1) 新增全局多源「🔍 查英文名」功能（豆瓣 / 百度百科 / 流媒体 / IMDb / 粘贴文本来源卡及季编辑器
+     *      平台信息卡均可用）：
+     *      - 豆瓣与百度百科详情载入时自动从「又名 / 原名 / 外文名」识别英文名；
+     *      - 点击「🔍 查英文名」并行检索 爱奇艺国际（iq.com）+ YouTube 官方频道（优酷/腾讯/爱奇艺/芒果/
+     *        华策等）+ IMDb 联想接口，按官方频道与中文标题匹配度排序展示候选，点选即应用英文名（若来源
+     *        含官方英文简介也自动带入）。
+     *   2) 原「⬆ 写入英文名」升级为面板内「⬆ 写入译名/简介」双语弹窗（支持剧集与电影）：
+     *      - 支持在 English (en-US)（英文名 + 英文简介）与 汉语 (zh-CN)（中文简介 + 可选翻译片名）间
+     *        一键切换；实时读取 TMDB 已有值对比警示防误覆盖，完整保留原名与所有多选/Kendo MultiSelect 字段。
+     *   3) 修复海报/剧照上传遇 HTTP 403 时提前抛出笼统提示而吞掉 TMDB 返回的真实 JSON 报错原因的问题；
+     *      修复 iq.com 搜索结果标题残留 <i> 高亮标签的问题。
      * - v1.0.11：
      *   1) 爱奇艺国内链接新增 iq.com 国际站英文名自动兜底：当国内与国际站使用不同 albumId（如《云初令》）
      *      导致按国内 ID 查不到英文名时，自动拿中文剧名查询 iq.com 搜索页，按导演/主演数字 ID + 年份 +
@@ -1099,6 +1111,7 @@
             originalTitle: "",
             englishTitle: "",
             englishTitleRaw: "",
+            englishOverview: "",
             platformName: "",
             year: 0,
             date: "",
@@ -1141,19 +1154,24 @@
     // 豆瓣详情（parseDoubanDetailHtml / parseDoubanRexxarJson 的产物）→ 统一记录
     function normalizeDoubanDetail(detail) {
         const d = detail && typeof detail === "object" ? detail : {};
+        const aliases = toList(d.aliases);
+        const originalTitle = String(d.originalTitle || "").trim();
+        const enPick = extractEnglishFromAliases(originalTitle, aliases);
         return createUnifiedRecord({
             source: "douban",
             sourceId: String(d.doubanId || ""),
             url: String(d.doubanUrl || (d.doubanId ? `https://movie.douban.com/subject/${d.doubanId}/` : "")),
             title: String(d.title || "").trim(),
-            originalTitle: String(d.originalTitle || "").trim(),
+            originalTitle,
+            englishTitle: enPick.englishTitle,
+            englishTitleRaw: enPick.englishTitleRaw,
             year: Number(d.year) || 0,
             date: normalizeAirDate(d.date || ""),
             runtime: Number(d.runtime) || 0,
             overview: String(d.overview || "").trim(),
             genres: toList(d.genres),
             countries: toList(d.countries),
-            aliases: toList(d.aliases),
+            aliases,
             directors: toList(d.directors),
             writers: toList(d.writers),
             cast: castToList(d.cast || d.actors),
@@ -1168,19 +1186,24 @@
     // 百度百科详情（parseBaikeDetailHtml 的产物）→ 统一记录
     function normalizeBaikeDetail(detail) {
         const d = detail && typeof detail === "object" ? detail : {};
+        const aliases = toList(d.aliases);
+        const originalTitle = String(d.originalTitle || "").trim();
+        const enPick = extractEnglishFromAliases(originalTitle, aliases);
         return createUnifiedRecord({
             source: "baike",
             sourceId: String(d.baikeId || ""),
             url: String(d.baikeUrl || (d.baikeId ? `https://baike.baidu.com/item/${encodeURIComponent(d.title || "")}/${d.baikeId}` : "")),
             title: String(d.title || "").trim(),
-            originalTitle: String(d.originalTitle || "").trim(),
+            originalTitle,
+            englishTitle: enPick.englishTitle,
+            englishTitleRaw: enPick.englishTitleRaw,
             year: Number(d.year) || parseYearValue(d.date || ""),
             date: normalizeAirDate(d.date || ""),
             runtime: Number(d.runtime) || 0,
             overview: String(d.overview || "").trim(),
             genres: toList(d.genres),
             countries: toList(d.countries),
-            aliases: toList(d.aliases),
+            aliases,
             directors: toList(d.directors),
             writers: toList(d.writers),
             cast: castToList(d.cast),
@@ -1253,6 +1276,7 @@
             title: String(rec.title || "").trim(),
             originalTitle: String(rec.originalTitle || "").trim(),
             englishTitle: String(rec.englishTitle || "").trim(),
+            englishOverview: String(rec.englishOverview || "").trim(),
             date: normalizeAirDate(rec.date || ""),
             runtime: Number(rec.runtime) > 0 ? Math.round(Number(rec.runtime)) : 0,
             overview: String(rec.overview || "").trim(),
@@ -1354,14 +1378,15 @@
 
 
     // src/episodes.js —— 季编辑器内部接口客户端 + 分集缩略图上传契约（纯 payload 构建供测试切片）
-    function extractPrimaryFactsPostUrl(html, finalUrl) {
+    function extractPrimaryFactsPostUrl(html, finalUrl, language) {
+        const lang = String(language || "en-US").trim() || "en-US";
         const text = String(html || "");
         const ajaxMatch = text.match(/url:\s*['"]([^'"]*\/remote\/primary_facts[^'"]*)['"]/);
         if (ajaxMatch && ajaxMatch[1]) return ajaxMatch[1];
         try {
             const parsed = new URL(String(finalUrl || ""), "https://www.themoviedb.org");
             const path = parsed.pathname.replace(/\/edit\/?$/, "/remote/primary_facts");
-            return `${path}?language=en-US`;
+            return `${path}?language=${encodeURIComponent(lang)}`;
         } catch (err) {
             return "";
         }
@@ -1398,18 +1423,21 @@
         return [];
     }
 
-    // 等价 jQuery $('#primary_facts_form').serialize()，并仅替换指定的翻译标题字段（en_US_name / en_US_title）
-    function buildPrimaryFactsParams(form, html, fieldName, newValue) {
+    // 等价 jQuery $('#primary_facts_form').serialize()，仅替换指定的翻译字段（支持单字段或 { fieldName: value } 多字段映射）
+    function buildPrimaryFactsParams(form, html, fieldUpdates, legacyNewValue) {
+        const updates = typeof fieldUpdates === "string"
+            ? { [fieldUpdates]: legacyNewValue }
+            : (fieldUpdates && typeof fieldUpdates === "object" ? fieldUpdates : {});
         const params = new URLSearchParams();
         const elements = Array.from((form && form.elements) || []);
-        let replaced = false;
+        const replacedKeys = new Set();
         for (const el of elements) {
             if (!el || !el.name || el.disabled) continue;
             const type = String(el.type || "").toLowerCase();
             if (type === "submit" || type === "button" || type === "reset" || type === "file") continue;
-            if (el.name === fieldName) {
-                params.append(fieldName, String(newValue ?? ""));
-                replaced = true;
+            if (Object.prototype.hasOwnProperty.call(updates, el.name)) {
+                params.append(el.name, String(updates[el.name] ?? ""));
+                replacedKeys.add(el.name);
                 continue;
             }
             if (type === "checkbox" || type === "radio") {
@@ -1427,7 +1455,9 @@
             }
             params.append(el.name, el.value);
         }
-        if (!replaced) params.append(fieldName, String(newValue ?? ""));
+        for (const key of Object.keys(updates)) {
+            if (!replacedKeys.has(key)) params.append(key, String(updates[key] ?? ""));
+        }
         return params;
     }
 
@@ -2910,7 +2940,7 @@
             if (!v || typeof v !== "object") return null;
             const url = normalizeIqComUrl(v.albumUrl || v.url || "");
             if (!url || !isIqComUrl(url)) return null;
-            const rawTitle = String(v.name || "").trim();
+            const rawTitle = String(v.name || "").replace(/<[^>]+>/g, "").trim();
             if (!rawTitle) return null;
             const englishTitle = formatEnglishTitle(rawTitle);
             const englishTitleRaw = englishTitle && rawTitle !== englishTitle ? rawTitle : "";
@@ -3061,6 +3091,234 @@
         return out;
     }
 
+    // —— 英文名 / 英文简介多源提取与清洗（豆瓣又名 / 百科外文名 / YouTube 官方频道 / IMDb / iq.com） ——
+    function extractEnglishFromAliases(originalTitle, aliases) {
+        const pool = [originalTitle, ...(Array.isArray(aliases) ? aliases : splitAliases(aliases))];
+        for (const raw of pool) {
+            const text = String(raw || "").trim();
+            if (!text || text.length < 2 || text.length > 90 || /^https?:\/\//i.test(text)) continue;
+            const formatted = formatEnglishTitle(text);
+            if (formatted && /[A-Za-z]{2,}/.test(formatted)) {
+                return { englishTitle: formatted, englishTitleRaw: text !== formatted ? text : "" };
+            }
+        }
+        return { englishTitle: "", englishTitleRaw: "" };
+    }
+
+    function isOfficialYouTubeChannel(channelName) {
+        return /\b(YOUKU|iQIYI|WeTV|Tencent\s*Video|MangoTV|Huace|Croton|CCTV|Bilibili|TVB|NewTV|Fresh\s*Drama|Yoyo\s*Television|MGTV|BSTAR|China\s*Zone)\b|优酷|爱奇艺|腾讯视频|芒果TV|华策|捷成华视|耀客|正午阳光/i.test(String(channelName || ""));
+    }
+
+    function cleanYouTubeEnglishCandidate(raw) {
+        let s = String(raw || "").replace(/#[^\s|｜丨]*/g, " ").replace(/[\u{1F300}-\u{1FAFF}\u{2600}-\u{27BF}]/gu, " ");
+        s = s.replace(/\b(?:ENG(?:LISH)?\s*(?:SUB|DUB)S?|MULTI[\s\-]*SUBS?|CC\s*SUBS?|FULL(?:\s*(?:MOVIE|EPISODE|EP|VER(?:SION)?))?|EP\s*\d+(?:\s*[-~]\s*\d+)?|E\d{1,3}|4K|1080P|720P|UHD|HDR|HD|OFFICIAL\s*(?:TRAILER|TEASER|MV|OST|VIDEO|LYRICS?\s*VIDEO)|TRAILER|TEASER|PREVIEW|HIGHLIGHT|CLIP|BEHIND\s+THE\s+SCENES?|NEW\s+CHINESE\s+(?:MOVIE|DRAMA)|CHINESE\s+(?:MOVIE|DRAMA)|HK\s+MOVIE|OST|MV)\b/gi, " ");
+        s = s.replace(/\b(?:Starring|Opens\s+In|Watch\s+Full|Click\s+to|Subscribe|Directed\s+by)\b[\s\S]*$/i, "");
+        s = s.replace(/\b(?:YOUKU(?:\s+(?:MOVIE|ROMANCE|ENGLISH|ANIMATION|SUSPENSE|DRAMA))?|iQIYI(?:\s+(?:TW|US|OFFICIAL))?|WeTV|Tencent\s*Video|MangoTV(?:\s+Drama)?|China\s+Huace\s+TV|HK\s+Movie|Get\s+(?:the\s+)?(?:iQIYI|WeTV|YOUKU)?\s*APP(?:\s+now)?)\b/gi, " ");
+        s = s.replace(/^[\s#\-—–:：|｜丨·.,;!?()\[\]【】《》"'“”‘’]+|[\s#\-—–:：|｜丨·.,;!?()\[\]【】《》"'“”‘’]+$/g, "");
+        s = s.replace(/\s+/g, " ").trim();
+        if (!s || s.length < 2 || s.length > 75 || /[\u3400-\u9FFF\u3040-\u30FF\uAC00-\uD7AF]/.test(s)) return "";
+        if (!/[A-Za-z]{2,}/.test(s)) return "";
+        if (/^(?:the|a|an|full|new|movie|drama|series|episode|part|season|special|bonus|video|shorts?)$/i.test(s)) return "";
+        return formatEnglishTitle(s);
+    }
+
+    function extractEnglishTitleFromYouTube(videoTitle, chineseTitle) {
+        const title = String(videoTitle || "").trim();
+        if (!title) return "";
+        const cn = String(chineseTitle || "").trim();
+        const cnEsc = cn ? cn.replace(/[.*+?^${}()|[\]\\]/g, "\\$&") : "";
+        // 1. 紧跟中文剧名后的英文名：【人间蒸发 Vanish from Sight】 / 《云初令》Yunchu's Vengeance EP01 / 墨雨云间 The Double EP01
+        if (cnEsc) {
+            const afterRe = new RegExp(`${cnEsc}[》】\\]\\s:：\\-—·]*([A-Za-z][A-Za-z0-9'’:\\-.,&!\\s]{1,75})`, "i");
+            const mAfter = title.match(afterRe);
+            if (mAfter) {
+                const cand = cleanYouTubeEnglishCandidate(mAfter[1]);
+                if (cand) return cand;
+            }
+            // 2. 紧贴中文剧名前的英文名：Special Forces: RoboCop (特种兵王之机械战警, 2026) / The Incredible Truth 《人间蒸发》
+            const beforeRe = new RegExp(`([A-Za-z][A-Za-z0-9'’:\\-.,&!\\s]{1,75})\\s*[\\(（《【\\[]\\s*${cnEsc}`, "i");
+            const mBefore = title.match(beforeRe);
+            if (mBefore) {
+                const cand = cleanYouTubeEnglishCandidate(mBefore[1]);
+                if (cand) return cand;
+            }
+        }
+        // 3. 括号/方括号里的纯英文片名：[Guardians of the Dafeng] / 【Guardians of the Dafeng】 / (The Sudden Vanished)
+        const bracketRe = /[\[【\(（]([A-Za-z][A-Za-z0-9'’:\-.,&!\s]{2,72})[\]】\)）]/g;
+        let bm;
+        while ((bm = bracketRe.exec(title)) !== null) {
+            const cand = cleanYouTubeEnglishCandidate(bm[1]);
+            if (cand) return cand;
+        }
+        // 4. 按分隔符分段提取：| / 丨 / ｜ / ——
+        const segs = title.split(/[|丨｜]|——|\|\|/);
+        for (const rawSeg of segs) {
+            let seg = cnEsc ? rawSeg.replace(new RegExp(cnEsc, "g"), " ") : rawSeg;
+            seg = seg.replace(/[\u3400-\u9FFF\u3040-\u30FF\uAC00-\uD7AF]+.*$/, "").trim();
+            if (!seg) {
+                const tail = rawSeg.replace(/^.*[\u3400-\u9FFF\u3040-\u30FF\uAC00-\uD7AF][》】\]\s:：\-]*/, "").trim();
+                seg = tail;
+            }
+            const cand = cleanYouTubeEnglishCandidate(seg);
+            if (cand) return cand;
+        }
+        return "";
+    }
+
+    // 从 YouTube 视频描述 / iq.com 简介中提取干净的英文剧情简介（过滤关注/下载/外链/标签与中文段落）
+    function extractEnglishOverviewFromText(text) {
+        const raw = String(text || "").replace(/\r\n?/g, "\n").trim();
+        if (!raw) return "";
+        const lines = raw.split("\n").map((line) => line.trim()).filter(Boolean);
+        const kept = [];
+        let explicitSyn = "";
+        for (const line of lines) {
+            if (/https?:\/\/\S+|youtu\.be|bit\.ly/i.test(line)) continue;
+            if (/^(?:subscribe|click\s+(?:here|the\s+link|to)|download|follow\s+us|join\s+membership|watch\s+more|free\s+episodes?|#)/i.test(line)) continue;
+            const synMatch = line.match(/^(?:synopsis|plot|story|summary|introduction|description)\s*[:：]\s*(.+)$/i);
+            const candidate = synMatch ? synMatch[1].trim() : line;
+            const clean = candidate.replace(/#[^\s]+/g, "").replace(/\s+/g, " ").trim();
+            if (clean.length < 35) continue;
+            const cjkCount = (clean.match(/[\u3400-\u9FFF\u3040-\u30FF\uAC00-\uD7AF]/g) || []).length;
+            const latinCount = (clean.match(/[A-Za-z]/g) || []).length;
+            if (latinCount < 30 || cjkCount / Math.max(1, clean.length) > 0.12) continue;
+            if (synMatch && !explicitSyn) {
+                explicitSyn = clean;
+                break;
+            }
+            kept.push(clean);
+            if (kept.join("\n").length >= 700) break;
+        }
+        const out = (explicitSyn || kept.join("\n")).trim();
+        return out.length >= 35 ? out.slice(0, 1000) : "";
+    }
+
+    function extractYouTubeInitialData(html) {
+        const text = String(html || "");
+        const marker = "var ytInitialData";
+        let idx = text.indexOf(marker);
+        if (idx < 0) idx = text.indexOf('window["ytInitialData"]');
+        if (idx < 0) return null;
+        const brace = text.indexOf("{", idx);
+        if (brace < 0) return null;
+        const endTag = text.indexOf("</script>", brace);
+        if (endTag < 0) return null;
+        const chunk = text.slice(brace, endTag).trim().replace(/;\s*$/, "");
+        try {
+            return JSON.parse(chunk);
+        } catch (err) {
+            return null;
+        }
+    }
+
+    function parseYouTubeSearchHtml(html, chineseTitle, refHints) {
+        const data = typeof html === "string" ? extractYouTubeInitialData(html) : html;
+        if (!data || typeof data !== "object") return [];
+        const cn = String(chineseTitle || "").trim();
+        const hints = Array.isArray(refHints) ? refHints.map((h) => String(h || "").trim()).filter((h) => h.length >= 2) : [];
+        const videos = [];
+        const walk = (node) => {
+            if (!node || typeof node !== "object" || videos.length >= 30) return;
+            if (Array.isArray(node)) {
+                for (const item of node) walk(item);
+                return;
+            }
+            if (node.videoRenderer && typeof node.videoRenderer === "object") {
+                const vr = node.videoRenderer;
+                const vTitle = Array.isArray(vr.title && vr.title.runs) ? vr.title.runs.map((r) => r.text || "").join("") : "";
+                const channel = Array.isArray(vr.ownerText && vr.ownerText.runs) ? vr.ownerText.runs.map((r) => r.text || "").join("") : "";
+                const snippet = Array.isArray(vr.detailedMetadataSnippets) && vr.detailedMetadataSnippets[0]
+                    && vr.detailedMetadataSnippets[0].snippetText && Array.isArray(vr.detailedMetadataSnippets[0].snippetText.runs)
+                    ? vr.detailedMetadataSnippets[0].snippetText.runs.map((r) => r.text || "").join("")
+                    : "";
+                if (vTitle && vr.videoId) videos.push({ videoId: String(vr.videoId), videoTitle: vTitle, channel, snippet });
+                return;
+            }
+            for (const key of Object.keys(node)) walk(node[key]);
+        };
+        walk(data);
+        const byEn = new Map();
+        for (let idx = 0; idx < videos.length; idx++) {
+            const v = videos[idx];
+            const en = extractEnglishTitleFromYouTube(v.videoTitle, cn);
+            if (!en) continue;
+            const official = isOfficialYouTubeChannel(v.channel);
+            const combined = `${v.videoTitle} ${v.snippet}`;
+            const hasCn = cn ? combined.includes(cn) : true;
+            if (cn && !hasCn && !(official && idx < 4)) continue;
+            let hintHits = 0;
+            for (const h of hints) if (combined.includes(h)) hintHits++;
+            const score = (official ? 20 : 0) + (hasCn ? 15 : 0) + hintHits * 5 - idx * 0.4;
+            const normKey = en.toLowerCase();
+            const prev = byEn.get(normKey);
+            if (!prev || score > prev.score) {
+                byEn.set(normKey, {
+                    englishTitle: en,
+                    englishTitleRaw: "",
+                    englishOverview: "",
+                    sourceType: "youtube",
+                    sourceLabel: official ? "YouTube 官方" : "YouTube",
+                    meta: v.channel || "",
+                    detail: v.videoTitle,
+                    videoId: v.videoId,
+                    url: `https://www.youtube.com/watch?v=${encodeURIComponent(v.videoId)}`,
+                    score
+                });
+            }
+        }
+        return Array.from(byEn.values()).sort((a, b) => b.score - a.score).slice(0, 5);
+    }
+
+    function parseImdbSuggestionResults(data, refYear) {
+        const list = data && Array.isArray(data.d) ? data.d : [];
+        const targetYear = Number(refYear) || 0;
+        const out = [];
+        for (const item of list) {
+            if (!item || !/^tt\d+$/i.test(String(item.id || ""))) continue;
+            const raw = String(item.l || "").trim();
+            const en = formatEnglishTitle(raw);
+            if (!en) continue;
+            const year = Number(item.y) || 0;
+            const yearDist = targetYear > 0 && year > 0 ? Math.abs(targetYear - year) : 99;
+            out.push({
+                englishTitle: en,
+                englishTitleRaw: raw !== en ? raw : "",
+                englishOverview: "",
+                sourceType: "imdb",
+                sourceLabel: "IMDb",
+                meta: [year || "", item.q || "", item.s || ""].filter(Boolean).join(" · "),
+                detail: `${raw}${year ? ` (${year})` : ""}`,
+                imdbId: String(item.id),
+                url: `https://www.imdb.com/title/${encodeURIComponent(item.id)}/`,
+                score: 12 - Math.min(yearDist, 10)
+            });
+        }
+        return out.sort((a, b) => b.score - a.score).slice(0, 4);
+    }
+
+    function mergeEnglishLookupCandidates(groups, maxTotal = 8) {
+        const out = [];
+        const byKey = new Map();
+        for (const group of Array.isArray(groups) ? groups : []) {
+            for (const item of Array.isArray(group) ? group : []) {
+                if (!item || !item.englishTitle) continue;
+                const key = item.englishTitle.toLowerCase();
+                if (byKey.has(key)) {
+                    const existing = byKey.get(key);
+                    if (!existing.englishOverview && item.englishOverview) existing.englishOverview = item.englishOverview;
+                    if (!existing.iqUrl && item.iqUrl) existing.iqUrl = item.iqUrl;
+                    if (!existing.videoId && item.videoId) existing.videoId = item.videoId;
+                    continue;
+                }
+                const copy = Object.assign({}, item);
+                byKey.set(key, copy);
+                out.push(copy);
+                if (out.length >= maxTotal) return out;
+            }
+        }
+        return out;
+    }
+
     // —— 运行时抓取（GM 跨域请求） ——
     async function tmdbhSiteGetJSON(url, jsonp, extraHeaders) {
         const headers = Object.assign({ "User-Agent": TMDBH_SITE_UA, "Accept": "application/json,text/plain,*/*" }, extraHeaders || {});
@@ -3085,6 +3343,32 @@
         const url = `https://www.iq.com/search?query=${encodeURIComponent(keyword)}&lang=en_us`;
         const html = await tmdbhSiteGetText(url, TMDBH_SITE_UA, { "Accept-Language": "en-US,en;q=0.9" });
         return mapIqComSearchResults(html);
+    }
+
+    async function tmdbhSearchYouTubeEnglish(title, refHints) {
+        const q = `${String(title || "").trim()} ENG SUB`;
+        const url = `https://www.youtube.com/results?search_query=${encodeURIComponent(q)}&hl=en&gl=US`;
+        const html = await tmdbhSiteGetText(url, TMDBH_SITE_UA, { "Accept-Language": "en-US,en;q=0.9" });
+        return parseYouTubeSearchHtml(html, title, refHints);
+    }
+
+    async function tmdbhFetchYouTubeEnglishOverview(videoId) {
+        if (!videoId) return "";
+        const html = await tmdbhSiteGetText(`https://www.youtube.com/watch?v=${encodeURIComponent(videoId)}&hl=en`, TMDBH_SITE_UA, { "Accept-Language": "en-US,en;q=0.9" });
+        const m = html.match(/"shortDescription"\s*:\s*"((?:\\.|[^"\\])*)"/);
+        if (!m) return "";
+        try {
+            const desc = JSON.parse(`"${m[1]}"`);
+            return extractEnglishOverviewFromText(desc);
+        } catch (err) {
+            return "";
+        }
+    }
+
+    async function tmdbhSearchImdbSuggestions(title, refYear) {
+        const url = `https://v3.sg.media-imdb.com/suggestion/x/${encodeURIComponent(String(title || "").trim())}.json`;
+        const data = await tmdbhSiteGetJSON(url);
+        return parseImdbSuggestionResults(data, refYear);
     }
 
     // 爱奇艺移动端页只对手机 UA 返回 SSR 数据（桌面 UA 是 JS 空壳）
@@ -3131,6 +3415,7 @@
         const title = String(r.title || r.englishTitle || "").trim();
         const englishTitle = String(r.englishTitle || "").trim();
         const englishTitleRaw = String(r.englishTitleRaw || "").trim();
+        const englishOverview = String(r.englishOverview || "").trim();
         const networks = toList(r.networks);
         return createUnifiedRecord({
             source: "streaming",
@@ -3140,6 +3425,7 @@
             title,
             englishTitle,
             englishTitleRaw,
+            englishOverview,
             year,
             date,
             runtime: Number(r.runtime) > 0 ? Math.round(Number(r.runtime)) : (Number(firstEp.runtime) || 0),
@@ -3303,6 +3589,7 @@
                 let coverFallback = "";
                 let englishTitle = "";
                 let englishTitleRaw = "";
+                let englishOverview = "";
                 let date = "";
                 let year = 0;
                 let runtime = 0;
@@ -3370,6 +3657,10 @@
                     if (!englishTitle && intlPageMeta.englishTitle) {
                         englishTitle = intlPageMeta.englishTitle;
                         englishTitleRaw = intlPageMeta.englishTitleRaw || "";
+                    }
+                    if (!englishOverview && intlPageMeta.overview) {
+                        const enOv = extractEnglishOverviewFromText(intlPageMeta.overview);
+                        if (enOv) englishOverview = enOv;
                     }
                     if (!title && intlPageMeta.title) title = intlPageMeta.title;
                     if (!overview && intlPageMeta.overview) overview = intlPageMeta.overview;
@@ -3442,6 +3733,7 @@
                     title: title || englishTitle,
                     englishTitle,
                     englishTitleRaw,
+                    englishOverview,
                     year,
                     date,
                     runtime,
@@ -3589,6 +3881,7 @@
                 let cover = "";
                 let englishTitle = "";
                 let englishTitleRaw = "";
+                let englishOverview = "";
                 let date = "";
                 let genres = [];
                 let countries = [];
@@ -4217,6 +4510,59 @@
         .tmdbh-body::-webkit-scrollbar-thumb, .tmdbh-detail::-webkit-scrollbar-thumb, .tmdbh-pane::-webkit-scrollbar-thumb, .tmdbh-fcard-list::-webkit-scrollbar-thumb, .tmdbh-table-wrap::-webkit-scrollbar-thumb { background: color-mix(in srgb, var(--tmdbh-muted) 38%, transparent); border-radius: 999px; }
         .tmdbh-body::-webkit-scrollbar-thumb:hover, .tmdbh-detail::-webkit-scrollbar-thumb:hover, .tmdbh-pane::-webkit-scrollbar-thumb:hover, .tmdbh-fcard-list::-webkit-scrollbar-thumb:hover, .tmdbh-table-wrap::-webkit-scrollbar-thumb:hover { background: color-mix(in srgb, var(--tmdbh-muted) 60%, transparent); }
         .tmdbh-body::-webkit-scrollbar-track, .tmdbh-detail::-webkit-scrollbar-track, .tmdbh-pane::-webkit-scrollbar-track, .tmdbh-fcard-list::-webkit-scrollbar-track { background: transparent; }
+        /* —— 英文名多源候选框 & 写入译名/简介面板弹窗 —— */
+        .tmdbh-en-lookup {
+            margin-top: 10px; padding: 10px 12px; border-radius: 14px;
+            border: 1px solid var(--tmdbh-border-soft); background: var(--tmdbh-field-bg);
+        }
+        .tmdbh-en-lookup-head {
+            display: flex; align-items: center; justify-content: space-between; gap: 8px;
+            font-size: 12px; margin-bottom: 6px;
+        }
+        .tmdbh-en-lookup-list { display: flex; flex-direction: column; gap: 6px; }
+        .tmdbh-en-item {
+            display: flex; align-items: center; justify-content: space-between; gap: 8px;
+            width: 100%; text-align: left; padding: 7px 10px; border-radius: 10px;
+            border: 1px solid var(--tmdbh-border-soft); background: var(--tmdbh-glass-soft);
+            color: var(--tmdbh-text); cursor: pointer; font: inherit; transition: border-color .15s ease, background .15s ease;
+        }
+        .tmdbh-en-item:hover { border-color: var(--tmdbh-accent); background: var(--tmdbh-highlight); }
+        .tmdbh-en-item-main { min-width: 0; flex: 1; display: flex; flex-direction: column; gap: 2px; }
+        .tmdbh-en-item-main strong { font-size: 13px; color: var(--tmdbh-accent); word-break: break-word; }
+        .tmdbh-en-item-main small { font-size: 11px; color: var(--tmdbh-muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+        .tmdbh-en-tag {
+            flex: none; font-size: 10px; font-weight: 600; padding: 2px 7px; border-radius: 999px;
+            background: var(--tmdbh-accent-soft); color: var(--tmdbh-accent); white-space: nowrap;
+        }
+        .tmdbh-modal-backdrop {
+            position: absolute; inset: 0; z-index: 30;
+            background: rgba(15, 20, 32, .48); backdrop-filter: blur(8px); -webkit-backdrop-filter: blur(8px);
+            display: flex; align-items: center; justify-content: center; padding: 16px;
+        }
+        .tmdbh-modal {
+            width: 100%; max-width: 520px; max-height: calc(100% - 24px);
+            display: flex; flex-direction: column; overflow: hidden;
+            border-radius: 18px; border: 1px solid var(--tmdbh-border);
+            background: var(--tmdbh-glass-strong); color: var(--tmdbh-text);
+            box-shadow: var(--tmdbh-shadow);
+        }
+        .tmdbh-modal-head {
+            display: flex; align-items: center; justify-content: space-between; gap: 10px;
+            padding: 12px 16px; border-bottom: 1px solid var(--tmdbh-border-soft);
+        }
+        .tmdbh-modal-head h4 { margin: 0; font-size: 14px; font-weight: 700; }
+        .tmdbh-modal-body { padding: 14px 16px; overflow: auto; display: flex; flex-direction: column; gap: 10px; }
+        .tmdbh-modal-foot {
+            display: flex; align-items: center; justify-content: flex-end; gap: 8px;
+            padding: 10px 16px; border-top: 1px solid var(--tmdbh-border-soft); background: var(--tmdbh-glass-soft);
+        }
+        .tmdbh-modal-tabs { display: flex; gap: 6px; }
+        .tmdbh-modal-check {
+            display: inline-flex; align-items: center; gap: 6px; cursor: pointer;
+            font-size: 12px; font-weight: 600; white-space: nowrap;
+        }
+        .tmdbh-modal-check input[type="checkbox"] { width: auto; margin: 0; flex: none; }
+        .tmdbh-warn-tag { color: var(--tmdbh-warn-ink); font-size: 11px; font-weight: 600; }
         @media (max-width: 900px) {
             .tmdbh-window { min-width: 340px; }
             .tmdbh-layout { grid-template-columns: 1fr; grid-template-rows: minmax(150px, 36%) minmax(0, 1fr); }
@@ -4296,6 +4642,11 @@
             manualImage: null,
             baikeEpisodes: [],
             baikeEpisodesError: "",
+            enLookupTarget: "",
+            enLookupQuery: "",
+            enLookupCandidates: [],
+            enLookupError: "",
+            factsModal: null,
             schedule: { pattern: "weekly", startNumber: 1, count: 12, perSlot: 1, weekdays: "一", intervalDays: 7, startDate: "", titleTemplate: "第{n}集", runtime: 0 },
             loading: {}
         };
@@ -4320,6 +4671,7 @@
                     <div class="tmdbh-viewtabs" data-role="viewtabs"></div>
                     <div class="tmdbh-winbody" data-role="body"></div>
                     <div class="tmdbh-winfoot" data-role="foot"></div>
+                    <div data-role="modal"></div>
                 </div>
             </div>
             <div class="tmdbh-toast" data-role="toast"></div>
@@ -4332,6 +4684,7 @@
         const viewTabsEl = shadow.querySelector('[data-role="viewtabs"]');
         const bodyEl = shadow.querySelector('[data-role="body"]');
         const footEl = shadow.querySelector('[data-role="foot"]');
+        const modalEl = shadow.querySelector('[data-role="modal"]');
         const toastEl = shadow.querySelector('[data-role="toast"]');
 
         toastEl.addEventListener("click", () => { toastEl.style.display = "none"; });
@@ -4541,13 +4894,16 @@
             const baikeEpsBtn = rec.source === "baike"
                 ? `<button class="tmdbh-btn compact ${isLoading("baike-episodes") ? "loading" : ""}" data-action="baike-episodes" ${isLoading("baike-episodes") ? "disabled" : ""} title="抓取百科词条里的分集剧情（集数/集名/简介），可复制或直接填入季编辑器的分集表格">⬇ 抓取分集剧情</button>`
                 : "";
+            const hasTarget = Boolean(resolveCurrentEntryTarget());
             const copyButtons = `
                 <div class="tmdbh-chip-row" data-role="copy-row">
                     <button class="tmdbh-btn compact" data-action="copy-field" data-copy="titleYear" title="复制「名称 (年份)」">⧉ 名称 (年份)</button>
                     <button class="tmdbh-btn compact" data-action="copy-field" data-copy="title" title="复制中文名称">⧉ 名称</button>
                     ${rec.originalTitle && rec.originalTitle !== rec.title ? `<button class="tmdbh-btn compact" data-action="copy-field" data-copy="originalTitle" title="复制原始标题">⧉ 原名</button>` : ""}
+                    <button class="tmdbh-btn compact ${isLoading("record-en-lookup") ? "loading" : ""}" data-action="record-en-lookup" ${isLoading("record-en-lookup") ? "disabled" : ""} title="并行搜索 爱奇艺国际(iq.com) / YouTube 官方频道 / IMDb 获取英文名（与英文简介）">🔍 查英文名</button>
                     ${rec.englishTitle ? `<button class="tmdbh-btn compact" data-action="copy-field" data-copy="englishTitle" title="${tmdbhEscAttr(rec.englishTitleRaw ? `复制英文名（官方原值：${rec.englishTitleRaw}）` : "复制官方英文名，用于 TMDB English (en-US)")}">⧉ 英文名</button>` : ""}
-                    ${rec.englishTitle && resolveCurrentEntryTarget() ? `<button class="tmdbh-btn compact ${isLoading("record-en-submit") ? "loading" : ""}" data-action="record-en-submit" ${isLoading("record-en-submit") ? "disabled" : ""} title="写入当前词条的 English (en-US) 翻译标题（不改原名，提交前可确认/编辑）">⬆ 写入英文名</button>` : ""}
+                    ${rec.englishOverview ? `<button class="tmdbh-btn compact" data-action="copy-field" data-copy="englishOverview" title="复制英文简介">⧉ 英文简介</button>` : ""}
+                    ${hasTarget ? `<button class="tmdbh-btn compact ${isLoading("record-facts-open") ? "loading" : ""}" data-action="record-facts-open" ${isLoading("record-facts-open") ? "disabled" : ""} title="打开面板弹窗，一键写入当前词条的 English (en-US) 英文名/英文简介 或 汉语 (zh-CN) 简介（不改原名）">⬆ 写入译名/简介</button>` : ""}
                     <button class="tmdbh-btn compact" data-action="copy-field" data-copy="date" title="复制上映/首播日期">⧉ 日期</button>
                     ${rec.overview ? `<button class="tmdbh-btn compact" data-action="copy-field" data-copy="overview" title="复制简介全文">⧉ 简介</button>` : ""}
                     ${posterBtn}
@@ -4561,15 +4917,45 @@
                     <div class="tmdbh-media-poster">${rec.poster ? `<img src="${tmdbhEscAttr(rec.poster)}" alt="海报" referrerpolicy="no-referrer" data-tmdbh-img="1">` : ""}</div>
                     <div class="tmdbh-media-copy">
                         <h3>${tmdbhEsc(rec.title)}${rec.originalTitle && rec.originalTitle !== rec.title ? `<span style="color:var(--tmdbh-muted);font-weight:400;font-size:13px;">（${tmdbhEsc(rec.originalTitle)}）</span>` : ""}</h3>
-                        ${rec.englishTitle && rec.englishTitle !== rec.title ? `<p style="color:var(--tmdbh-accent);font-weight:600;margin-top:2px;" title="${tmdbhEscAttr(rec.englishTitleRaw ? `官方原值：${rec.englishTitleRaw}（已转为 TMDB 推荐 Title Case）` : "国际站官方英文名")}">EN: ${tmdbhEsc(rec.englishTitle)}</p>` : ""}
+                        ${rec.englishTitle && rec.englishTitle !== rec.title ? `<p style="color:var(--tmdbh-accent);font-weight:600;margin-top:2px;" title="${tmdbhEscAttr(rec.englishTitleRaw ? `官方原值：${rec.englishTitleRaw}（已转为 TMDB 推荐 Title Case）` : "国际站/官方英文名")}">EN: ${tmdbhEsc(rec.englishTitle)}</p>` : ""}
+                        ${rec.englishOverview ? `<p style="color:var(--tmdbh-muted);font-size:12px;margin-top:2px;" title="${tmdbhEscAttr(rec.englishOverview)}">EN 简介: ${tmdbhEsc(tmdbhTruncate(rec.englishOverview, 110))}</p>` : ""}
                         <p>${tmdbhEsc([sourceName + (rec.sourceId ? ` · ${rec.sourceId}` : ""), rec.date, rec.rating ? `★ ${rec.rating}` : ""].filter(Boolean).join(" ｜ "))}${link}</p>
                         <div class="tmdbh-chip-row">${recordChips(rec)}</div>
                         ${copyButtons}
+                        ${renderEnLookupBlock("record")}
                         ${rec.overview ? `<p class="tmdbh-media-overview">${tmdbhEsc(rec.overview)}</p>` : ""}
                         ${recordPeopleLines(rec)}
                     </div>
                 </div>
                 ${renderBaikeEpisodesBlock(rec)}
+            `;
+        }
+
+        function renderEnLookupBlock(scope) {
+            if (state.enLookupTarget !== scope) return "";
+            if (!state.enLookupCandidates.length && !state.enLookupError) return "";
+            return `
+                <div class="tmdbh-en-lookup">
+                    <div class="tmdbh-en-lookup-head">
+                        <b>英文名候选（${tmdbhEsc(state.enLookupQuery || "")}）</b>
+                        <button type="button" class="tmdbh-btn compact" data-action="en-lookup-close">✕ 收起</button>
+                    </div>
+                    ${state.enLookupError ? `<div class="tmdbh-hint" style="color:var(--tmdbh-err);">${tmdbhEsc(state.enLookupError)}</div>` : ""}
+                    ${state.enLookupCandidates.length ? `
+                        <div class="tmdbh-en-lookup-list">
+                            ${state.enLookupCandidates.map((cand, idx) => `
+                                <button type="button" class="tmdbh-en-item" data-action="en-lookup-pick" data-en-idx="${idx}" title="${tmdbhEscAttr([cand.detail, cand.meta].filter(Boolean).join(" ｜ "))}">
+                                    <span class="tmdbh-en-item-main">
+                                        <strong>${tmdbhEsc(cand.englishTitle)}</strong>
+                                        <small>${tmdbhEsc([cand.meta, cand.detail && cand.detail !== cand.englishTitle ? cand.detail : ""].filter(Boolean).join(" · "))}</small>
+                                    </span>
+                                    <span class="tmdbh-en-tag">${tmdbhEsc(cand.sourceLabel || "候选")}</span>
+                                </button>
+                            `).join("")}
+                        </div>
+                        <div class="tmdbh-hint" style="margin-top:6px;">点选即应用为当前英文名（爱奇艺国际 / YouTube 候选还会尝试同步提取官方英文简介）。</div>
+                    ` : ""}
+                </div>
             `;
         }
 
@@ -4795,14 +5181,17 @@
                                 <div class="tmdbh-site-meta-copy">
                                     <b>${tmdbhEsc(state.siteMeta.title || "（未命名）")}</b>
                                     ${state.siteMeta.englishTitle ? `<small style="color:var(--tmdbh-accent);font-weight:600;" title="${tmdbhEscAttr(state.siteMeta.englishTitleRaw ? `官方原值：${state.siteMeta.englishTitleRaw}（已转为 TMDB 推荐 Title Case）` : "国际站官方英文名")}">EN: ${tmdbhEsc(state.siteMeta.englishTitle)}</small>` : ""}
+                                    ${state.siteMeta.englishOverview ? `<small title="${tmdbhEscAttr(state.siteMeta.englishOverview)}">EN 简介：${tmdbhEsc(tmdbhTruncate(state.siteMeta.englishOverview, 60))}</small>` : ""}
                                     <small>${tmdbhEsc(state.siteMeta.platform)}${state.siteMeta.episodeCnt ? ` · ${state.siteMeta.episodeCnt} 集` : ""}${state.siteMeta.overview ? ` · ${tmdbhEsc(tmdbhTruncate(state.siteMeta.overview, 60))}` : ""}</small>
+                                    <button type="button" class="tmdbh-btn compact ${isLoading("site-en-lookup") ? "loading" : ""}" data-action="site-en-lookup" ${isLoading("site-en-lookup") ? "disabled" : ""} title="多源搜索英文名（iq.com / YouTube 官方 / IMDb）">🔍 查英文名</button>
                                     ${state.siteMeta.englishTitle ? `<button type="button" class="tmdbh-btn compact" data-action="site-en-copy" title="复制英文名用于 TMDB English (en-US) 翻译">⧉ 复制英文名</button>` : ""}
-                                    ${state.siteMeta.englishTitle && resolveCurrentEntryTarget() ? `<button type="button" class="tmdbh-btn compact ${isLoading("site-en-submit") ? "loading" : ""}" data-action="site-en-submit" ${isLoading("site-en-submit") ? "disabled" : ""} title="写入当前词条的 English (en-US) 翻译标题（不改原名，提交前可确认/编辑）">⬆ 写入英文名</button>` : ""}
+                                    ${resolveCurrentEntryTarget() ? `<button type="button" class="tmdbh-btn compact ${isLoading("site-facts-open") ? "loading" : ""}" data-action="site-facts-open" ${isLoading("site-facts-open") ? "disabled" : ""} title="写入当前词条的 English (en-US) 英文名/英文简介 或 汉语 (zh-CN) 简介（不改原名）">⬆ 写入译名/简介</button>` : ""}
                                     ${state.siteMeta.cover ? `<button type="button" class="tmdbh-btn compact" data-action="site-cover-copy">⧉ 复制直链</button>` : ""}
                                     ${state.siteMeta.cover && pageContext.tvId != null ? `<button type="button" class="tmdbh-btn compact ${isLoading("cover-upload") ? "loading" : ""}" data-action="site-cover-upload" ${isLoading("cover-upload") ? "disabled" : ""} title="下载封面 → 按 TMDB 规范处理 → 直传为本季海报">⬆ 上传为季海报</button>` : ""}
                                     ${state.siteMeta.cover && pageContext.tvId != null ? `<button type="button" class="tmdbh-btn compact ${isLoading("series-cover-upload") ? "loading" : ""}" data-action="site-cover-upload-series" ${isLoading("series-cover-upload") ? "disabled" : ""} title="下载封面 → 按 TMDB 规范处理 → 直传为剧集主词条海报">⬆ 上传为词条海报</button>` : ""}
                                 </div>
-                            </div>` : ""}
+                            </div>
+                            ${renderEnLookupBlock("site")}` : ""}
                         <div class="tmdbh-row">
                             <button class="tmdbh-btn" data-action="parse-episodes">解析列表</button>
                             <button class="tmdbh-btn ${isLoading("ep-clipboard") ? "loading" : ""}" data-action="ep-clipboard" ${isLoading("ep-clipboard") ? "disabled" : ""} title="读取剪贴板内容并解析">📋 剪贴板</button>
@@ -5120,6 +5509,11 @@
             if (!sameRecord) {
                 state.baikeEpisodes = [];
                 state.baikeEpisodesError = "";
+                if (state.enLookupTarget === "record") {
+                    state.enLookupTarget = "";
+                    state.enLookupCandidates = [];
+                    state.enLookupError = "";
+                }
             }
             state.record = record;
             state.recordError = "";
@@ -5437,6 +5831,7 @@
                 title: String(result.title || "").trim(),
                 englishTitle: String(result.englishTitle || "").trim(),
                 englishTitleRaw: String(result.englishTitleRaw || "").trim(),
+                englishOverview: String(result.englishOverview || "").trim(),
                 overview: String(result.overview || "").trim(),
                 cover: String(result.cover || "").trim(),
                 coverFallback: String(result.coverFallback || "").trim(),
@@ -5543,7 +5938,124 @@
             }
         }
 
-        // —— 当前 TMDB 主词条定位与一键写入 English (en-US) 翻译标题 ——
+        // —— 多源英文名/英文简介检索（条目又名 + iq.com + YouTube 官方频道 + IMDb） ——
+        async function runEnglishLookup(scope) {
+            const isSite = scope === "site";
+            const srcObj = isSite ? state.siteMeta : state.record;
+            const queryTitle = String(srcObj && srcObj.title || "").trim();
+            if (!queryTitle) {
+                toast("请先载入条目再查英文名", "err");
+                return;
+            }
+            const loadingKey = isSite ? "site-en-lookup" : "record-en-lookup";
+            setLoading(loadingKey, true);
+            state.enLookupTarget = scope;
+            state.enLookupQuery = queryTitle;
+            state.enLookupCandidates = [];
+            state.enLookupError = "";
+            renderBody();
+            try {
+                const localList = [];
+                const aliasPool = isSite ? [] : [srcObj.originalTitle, ...(Array.isArray(srcObj.aliases) ? srcObj.aliases : [])];
+                for (const raw of aliasPool) {
+                    const fmt = formatEnglishTitle(raw);
+                    if (fmt && /[A-Za-z]{2,}/.test(fmt)) {
+                        localList.push({
+                            englishTitle: fmt,
+                            englishTitleRaw: String(raw || "").trim() !== fmt ? String(raw || "").trim() : "",
+                            englishOverview: "",
+                            sourceType: "alias",
+                            sourceLabel: "条目又名",
+                            meta: "豆瓣 / 百科自带",
+                            detail: String(raw || "").trim(),
+                            score: 30
+                        });
+                    }
+                }
+                const refHints = isSite ? [] : [
+                    ...(Array.isArray(srcObj.directors) ? srcObj.directors.slice(0, 2) : []),
+                    ...(Array.isArray(srcObj.cast) ? srcObj.cast.slice(0, 4).map((c) => c && c.name) : [])
+                ].filter(Boolean);
+                const refYear = Number(!isSite && srcObj.year) || 0;
+                const [iqRes, ytRes, imdbRes] = await Promise.allSettled([
+                    tmdbhSearchIqCom(queryTitle),
+                    tmdbhSearchYouTubeEnglish(queryTitle, refHints),
+                    tmdbhSearchImdbSuggestions(queryTitle, refYear)
+                ]);
+                const iqList = iqRes.status === "fulfilled"
+                    ? iqRes.value.filter((item) => item && item.englishTitle).slice(0, 4).map((item) => ({
+                        englishTitle: item.englishTitle,
+                        englishTitleRaw: item.englishTitleRaw || "",
+                        englishOverview: "",
+                        sourceType: "iqiyi",
+                        sourceLabel: "爱奇艺国际",
+                        meta: [item.year || "", item.intro || ""].filter(Boolean).join(" · "),
+                        detail: item.rawTitle || item.englishTitle,
+                        iqUrl: item.url,
+                        score: 25
+                    }))
+                    : [];
+                const ytList = ytRes.status === "fulfilled" ? ytRes.value : [];
+                const imdbList = imdbRes.status === "fulfilled" ? imdbRes.value : [];
+                const merged = mergeEnglishLookupCandidates([localList, iqList, ytList, imdbList], 8);
+                state.enLookupCandidates = merged;
+                if (!merged.length) {
+                    state.enLookupError = "未在 爱奇艺国际 / YouTube / IMDb 查到英文名（可点「⬆ 写入译名/简介」手动输入）";
+                    toast("未搜到英文名候选", "err");
+                } else {
+                    const srcCounts = [];
+                    if (localList.length) srcCounts.push(`又名 ${localList.length}`);
+                    if (iqList.length) srcCounts.push(`iq.com ${iqList.length}`);
+                    if (ytList.length) srcCounts.push(`YouTube ${ytList.length}`);
+                    if (imdbList.length) srcCounts.push(`IMDb ${imdbList.length}`);
+                    toast(`找到 ${merged.length} 个英文名候选（${srcCounts.join(" / ")}），点击即可选用`, "ok");
+                }
+            } catch (err) {
+                state.enLookupError = `查询失败：${err.message}`;
+                toast(`查英文名失败：${err.message}`, "err");
+            } finally {
+                setLoading(loadingKey, false);
+            }
+        }
+
+        async function pickEnglishLookupCandidate(index) {
+            const cand = state.enLookupCandidates[Number(index)];
+            if (!cand || !cand.englishTitle) return;
+            const scope = state.enLookupTarget;
+            const targetObj = scope === "site" ? state.siteMeta : state.record;
+            if (!targetObj) return;
+            targetObj.englishTitle = cand.englishTitle;
+            targetObj.englishTitleRaw = cand.englishTitleRaw || "";
+            if (cand.englishOverview) targetObj.englishOverview = cand.englishOverview;
+            renderBody();
+            schedulePersistPanelState();
+            toast(`已选用英文名：${cand.englishTitle}（来源：${cand.sourceLabel}）`, "ok");
+            if (!cand.englishOverview && (cand.iqUrl || cand.videoId)) {
+                try {
+                    let enOv = "";
+                    if (cand.iqUrl) {
+                        const html = await tmdbhSiteGetText(cand.iqUrl, TMDBH_SITE_UA, { "Accept-Language": "en-US,en;q=0.9" });
+                        const meta = parseIqComAlbumNextData(html);
+                        if (meta && meta.overview) enOv = extractEnglishOverviewFromText(meta.overview);
+                    }
+                    if (!enOv && cand.videoId) {
+                        enOv = await tmdbhFetchYouTubeEnglishOverview(cand.videoId);
+                    }
+                    if (enOv) {
+                        cand.englishOverview = enOv;
+                        const currentObj = scope === "site" ? state.siteMeta : state.record;
+                        if (currentObj && currentObj.englishTitle === cand.englishTitle) {
+                            currentObj.englishOverview = enOv;
+                            renderBody();
+                            schedulePersistPanelState();
+                            toast(`已同步抓到英文简介（${enOv.length} 字符）`, "ok");
+                        }
+                    }
+                } catch (err) { /* 英文简介补抓失败静默忽略 */ }
+            }
+        }
+
+        // —— 当前 TMDB 主词条定位与面板内双语「写入译名/简介」弹窗（English en-US / 汉语 zh-CN） ——
         function resolveCurrentEntryTarget() {
             if (pageContext.mediaType === "tv") {
                 const id = Number(pageContext.tvId || pageContext.id || 0);
@@ -5556,26 +6068,92 @@
             return null;
         }
 
-        async function submitEnglishTitleToTmdb(suggestedTitle, loadingKey) {
-            const target = resolveCurrentEntryTarget();
-            if (!target) {
-                toast("当前页面没有已创建的 TMDB 词条 ID（新建页请先点「⧉ 英文名」复制）", "err");
+        function renderFactsModal() {
+            const m = state.factsModal;
+            if (!m) {
+                modalEl.innerHTML = "";
                 return;
             }
-            const defaultTitle = String(suggestedTitle || "").trim();
-            if (!defaultTitle) {
-                toast("没有可写入的英文名", "err");
-                return;
-            }
-            setLoading(loadingKey, true);
+            const isEn = m.lang === "en-US";
+            const langLabel = isEn ? "English (en-US)" : "汉语 (zh-CN)";
+            const titleWarn = m.writeTitle && m.currentTitle && m.draftTitle.trim() !== m.currentTitle;
+            const ovWarn = m.writeOverview && m.currentOverview && m.draftOverview.trim() !== m.currentOverview;
+            const zhOrigHint = !isEn && /[\u3400-\u9FFF]/.test(m.originalName || "") && !m.currentTitle
+                ? `<div class="tmdbh-hint">中文原语词条按 TMDB 规范通常保持「翻译片名」为空，默认不勾选；如需覆盖可手动勾选。</div>`
+                : "";
+            modalEl.innerHTML = `
+                <div class="tmdbh-modal-backdrop" data-action="facts-backdrop">
+                    <div class="tmdbh-modal" role="dialog" aria-modal="true" aria-label="写入 TMDB 译名与简介">
+                        <div class="tmdbh-modal-head">
+                            <h4>写入 TMDB ${tmdbhEsc(m.target.label)} #${tmdbhEsc(m.target.id)} 译名 / 简介</h4>
+                            <button type="button" class="tmdbh-iconbtn" data-action="facts-close" title="关闭（Esc）">✕</button>
+                        </div>
+                        <div class="tmdbh-modal-body">
+                            <div class="tmdbh-modal-tabs">
+                                <button type="button" class="tmdbh-btn compact ${isEn ? "primary" : ""}" data-action="facts-lang" data-lang="en-US" ${m.loading || m.submitting ? "disabled" : ""}>English (en-US)</button>
+                                <button type="button" class="tmdbh-btn compact ${!isEn ? "primary" : ""}" data-action="facts-lang" data-lang="zh-CN" ${m.loading || m.submitting ? "disabled" : ""}>汉语 (zh-CN)</button>
+                            </div>
+                            ${m.loading ? `<div class="tmdbh-hint">正在读取 TMDB 官方 ${tmdbhEsc(langLabel)} 编辑表单…</div>` : ""}
+                            ${m.error ? `<div class="tmdbh-status show err">✕ ${tmdbhEsc(m.error)}</div>` : ""}
+                            ${!m.loading && !m.error ? `
+                                <div class="tmdbh-hint">原名（保持不变）：<b>${tmdbhEsc(m.originalName || "（未读取到）")}</b></div>
+                                <div>
+                                    <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:4px;">
+                                        <label class="tmdbh-modal-check">
+                                            <input type="checkbox" data-facts-field="writeTitle" ${m.writeTitle ? "checked" : ""}>
+                                            <span>写入${isEn ? "英文名" : "翻译片名"}（${tmdbhEsc(m.nameFieldName || "")}）</span>
+                                        </label>
+                                        ${titleWarn ? `<span class="tmdbh-warn-tag">⚠ 将覆盖现有值</span>` : ""}
+                                    </div>
+                                    <input type="text" data-facts-field="draftTitle" value="${tmdbhEscAttr(m.draftTitle)}" placeholder="${isEn ? "输入 English (en-US) 英文标题" : "输入 汉语 (zh-CN) 翻译片名（中文原片一般留空）"}">
+                                    <div class="tmdbh-hint">TMDB 当前值：${m.currentTitle ? tmdbhEsc(m.currentTitle) : "（空）"}</div>
+                                    ${zhOrigHint}
+                                </div>
+                                <div>
+                                    <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:4px;">
+                                        <label class="tmdbh-modal-check">
+                                            <input type="checkbox" data-facts-field="writeOverview" ${m.writeOverview ? "checked" : ""}>
+                                            <span>写入${isEn ? "英文简介" : "中文简介"}（${tmdbhEsc(m.overviewFieldName || "")}）</span>
+                                        </label>
+                                        ${ovWarn ? `<span class="tmdbh-warn-tag">⚠ 将覆盖现有简介</span>` : ""}
+                                    </div>
+                                    <textarea data-facts-field="draftOverview" style="min-height:96px;" placeholder="${isEn ? "输入英文简介（未勾选则保留 TMDB 原值不变）" : "输入中文简介（未勾选则保留 TMDB 原值不变）"}">${tmdbhEsc(m.draftOverview)}</textarea>
+                                    <div class="tmdbh-hint">TMDB 当前简介：${m.currentOverview ? `已有 ${m.currentOverview.length} 字（${tmdbhEsc(tmdbhTruncate(m.currentOverview, 48))}）` : "（空）"}</div>
+                                </div>
+                                ${isEn && m.suggested.zhOverview ? `
+                                    <details class="tmdbh-more">
+                                        <summary>参考中文简介（不会自动写入 en-US，方便对照）</summary>
+                                        <div class="tmdbh-hint" style="margin-top:6px;white-space:pre-wrap;">${tmdbhEsc(m.suggested.zhOverview)}</div>
+                                    </details>
+                                ` : ""}
+                            ` : ""}
+                        </div>
+                        <div class="tmdbh-modal-foot">
+                            <button type="button" class="tmdbh-btn" data-action="facts-close" ${m.submitting ? "disabled" : ""}>关闭</button>
+                            <button type="button" class="tmdbh-btn primary ${m.submitting ? "loading" : ""}" data-action="facts-submit" ${m.loading || m.submitting || Boolean(m.error) ? "disabled" : ""}>⬆ 提交到 TMDB（${tmdbhEsc(m.lang)}）</button>
+                        </div>
+                    </div>
+                </div>
+            `;
+        }
+
+        async function loadPrimaryFactsForModal(lang) {
+            const m = state.factsModal;
+            if (!m) return;
+            const targetLang = lang === "zh-CN" ? "zh-CN" : "en-US";
+            m.lang = targetLang;
+            m.loading = true;
+            m.error = "";
+            renderFactsModal();
             try {
-                const editUrl = `/${target.mediaType}/${target.id}/edit?translate=true&language=en-US`;
+                const editUrl = `/${m.target.mediaType}/${m.target.id}/edit?translate=true&language=${encodeURIComponent(targetLang)}`;
                 const editResp = await fetch(editUrl, { credentials: "same-origin" });
+                if (state.factsModal !== m || m.lang !== targetLang) return;
                 if (editResp.status === 401 || editResp.status === 403) {
                     throw new Error(`未登录或无编辑权限（HTTP ${editResp.status}）`);
                 }
                 if (!editResp.ok) {
-                    throw new Error(`读取官方 en-US 编辑页失败（HTTP ${editResp.status}）`);
+                    throw new Error(`读取官方 ${targetLang} 编辑页失败（HTTP ${editResp.status}）`);
                 }
                 const html = await editResp.text();
                 const doc = new DOMParser().parseFromString(html, "text/html");
@@ -5583,42 +6161,128 @@
                 if (!form) {
                     throw new Error("未找到 #primary_facts_form（可能已退出登录或触发安全验证）");
                 }
-                const nameField = form.querySelector('input[name="en_US_name"], input[name="en_US_title"]');
-                if (!nameField) {
-                    throw new Error("未在表单中找到 en_US_name / en_US_title 字段（TMDB 页面结构可能已变化）");
+                const langKey = targetLang.replace("-", "_");
+                const nameField = form.querySelector(`input[name="${langKey}_name"], input[name="${langKey}_title"]`);
+                const overviewField = form.querySelector(`textarea[name="${langKey}_overview"]`);
+                if (!nameField && !overviewField) {
+                    throw new Error(`未在表单中找到 ${langKey}_name / ${langKey}_title / ${langKey}_overview 字段`);
                 }
                 const origField = form.querySelector('input[name="original_name"], input[name="original_title"]');
                 const originalName = origField ? String(origField.value || "").trim() : "";
-                const currentVal = String(nameField.value || "").trim();
-                const postUrl = extractPrimaryFactsPostUrl(html, editResp.url);
-                if (!postUrl) {
-                    throw new Error("未能解析 primary_facts 提交地址");
+                const currentTitle = nameField ? String(nameField.value || "").trim() : "";
+                const currentOverview = overviewField ? String(overviewField.value || "").trim() : "";
+                const postUrl = extractPrimaryFactsPostUrl(html, editResp.url, targetLang);
+                if (!postUrl) throw new Error("未能解析 primary_facts 提交地址");
+                m.formHtml = html;
+                m.postUrl = postUrl;
+                m.originalName = originalName;
+                m.nameFieldName = nameField ? nameField.name : "";
+                m.overviewFieldName = overviewField ? overviewField.name : "";
+                m.currentTitle = currentTitle;
+                m.currentOverview = currentOverview;
+                if (targetLang === "en-US") {
+                    const sugT = String(m.suggested.enTitle || "").trim();
+                    const sugO = String(m.suggested.enOverview || "").trim();
+                    m.writeTitle = Boolean(nameField && sugT);
+                    m.draftTitle = sugT || currentTitle;
+                    m.writeOverview = Boolean(overviewField && sugO);
+                    m.draftOverview = sugO || currentOverview;
+                } else {
+                    const hasCjkOrig = /[\u3400-\u9FFF]/.test(originalName);
+                    const sugT = String(m.suggested.zhTitle || "").trim();
+                    const sugO = String(m.suggested.zhOverview || "").trim();
+                    m.writeTitle = Boolean(nameField && sugT && !hasCjkOrig);
+                    m.draftTitle = !hasCjkOrig ? (sugT || currentTitle) : currentTitle;
+                    m.writeOverview = Boolean(overviewField && sugO);
+                    m.draftOverview = sugO || currentOverview;
                 }
-                const promptLines = [
-                    `将写入 TMDB ${target.label} #${target.id} 的 English (en-US) 翻译标题：`,
-                    originalName ? `原名（保持不变）：${originalName}` : "",
-                    currentVal
-                        ? `当前已有 en-US 英文名：${currentVal}（⚠ 点确定将覆盖！）`
-                        : "当前 en-US 英文名：（空）",
-                    "",
-                    "可直接微调后点确定提交，点取消放弃："
-                ].filter((line, idx, arr) => line !== "" || (idx > 0 && arr[idx - 1] !== ""));
-                const input = window.prompt(promptLines.join("\n"), defaultTitle);
-                if (input === null) return;
-                const finalTitle = String(input).trim();
-                if (!finalTitle) {
-                    toast("英文名不能为空，已取消提交", "err");
+                m.loading = false;
+                renderFactsModal();
+            } catch (err) {
+                if (state.factsModal !== m) return;
+                m.loading = false;
+                m.error = err.message || String(err);
+                renderFactsModal();
+            }
+        }
+
+        async function openPrimaryFactsModal(suggested) {
+            const target = resolveCurrentEntryTarget();
+            if (!target) {
+                toast("当前页面没有已创建的 TMDB 词条 ID（新建页请先点复制按钮）", "err");
+                return;
+            }
+            const sug = suggested && typeof suggested === "object" ? suggested : {};
+            const defaultLang = (sug.enTitle || sug.enOverview) ? "en-US" : "zh-CN";
+            state.factsModal = {
+                target,
+                lang: defaultLang,
+                suggested: {
+                    enTitle: String(sug.enTitle || "").trim(),
+                    enOverview: String(sug.enOverview || "").trim(),
+                    zhTitle: String(sug.zhTitle || "").trim(),
+                    zhOverview: String(sug.zhOverview || "").trim()
+                },
+                loading: true,
+                submitting: false,
+                error: "",
+                formHtml: "",
+                postUrl: "",
+                originalName: "",
+                nameFieldName: "",
+                overviewFieldName: "",
+                currentTitle: "",
+                currentOverview: "",
+                writeTitle: false,
+                draftTitle: "",
+                writeOverview: false,
+                draftOverview: ""
+            };
+            await loadPrimaryFactsForModal(defaultLang);
+        }
+
+        async function submitPrimaryFactsModal() {
+            const m = state.factsModal;
+            if (!m || m.loading || m.submitting) return;
+            const updates = {};
+            const changedLabels = [];
+            if (m.writeTitle && m.nameFieldName) {
+                const val = String(m.draftTitle || "").trim();
+                if (!val) {
+                    toast("已勾选「写入译名」，但标题为空（如不想改译名请取消勾选）", "err");
                     return;
                 }
-                if (finalTitle === currentVal) {
-                    toast(`TMDB 当前 en-US 英文名已是「${finalTitle}」，无需重复提交`, "ok");
+                if (val !== m.currentTitle) {
+                    updates[m.nameFieldName] = val;
+                    changedLabels.push(`译名「${val}」`);
+                }
+            }
+            if (m.writeOverview && m.overviewFieldName) {
+                const val = String(m.draftOverview || "").trim();
+                if (!val) {
+                    toast("已勾选「写入简介」，但简介为空（如不想改简介请取消勾选）", "err");
                     return;
                 }
-                const params = buildPrimaryFactsParams(form, html, nameField.name, finalTitle);
+                if (val !== m.currentOverview) {
+                    updates[m.overviewFieldName] = val;
+                    changedLabels.push(`简介（${val.length} 字）`);
+                }
+            }
+            if (!Object.keys(updates).length) {
+                toast("所选内容与 TMDB 当前值一致（或未勾选任何字段），无需提交", "ok");
+                return;
+            }
+            m.submitting = true;
+            renderFactsModal();
+            try {
+                const doc = new DOMParser().parseFromString(m.formHtml, "text/html");
+                const form = doc.getElementById("primary_facts_form");
+                if (!form) throw new Error("表单状态异常，请关闭重试");
+                const params = buildPrimaryFactsParams(form, m.formHtml, updates);
                 if (!params.get("authenticity_token")) {
                     throw new Error("表单缺少 authenticity_token，已中止提交（请确认已登录 TMDB）");
                 }
-                const postResp = await fetch(postUrl, {
+                const postResp = await fetch(m.postUrl, {
                     method: "POST",
                     credentials: "same-origin",
                     headers: {
@@ -5629,36 +6293,52 @@
                     body: params.toString()
                 });
                 const text = await postResp.text();
+                let data = null;
+                try { data = JSON.parse(text); } catch (err) { data = null; }
+                const serverDetail = extractTmdbJsonError(data);
+                if (serverDetail) {
+                    throw new Error(`TMDB 拒绝（HTTP ${postResp.status}）：${serverDetail}`);
+                }
                 if (postResp.status === 401 || postResp.status === 403) {
                     throw new Error(`未登录或无权限（HTTP ${postResp.status}）`);
                 }
-                let data = null;
-                try {
-                    data = JSON.parse(text);
-                } catch (err) {
+                if (!data) {
                     throw new Error(`响应异常（HTTP ${postResp.status}，非 JSON），可能已退出登录`);
-                }
-                if (data && data.failure) {
-                    const errors = Array.isArray(data.failure.errors)
-                        ? data.failure.errors.join("；")
-                        : (data.failure.message || JSON.stringify(data.failure));
-                    throw new Error(`TMDB 拒绝：${String(errors).slice(0, 200)}`);
-                }
-                if (data && data.error) {
-                    throw new Error(`TMDB 返回错误：${String(data.error).slice(0, 200)}`);
                 }
                 if (!postResp.ok) {
                     throw new Error(`HTTP ${postResp.status} ${text.slice(0, 180)}`);
                 }
-                if (data && data.success === false) {
+                if (data.success === false) {
                     throw new Error(String(data.message || "TMDB 未确认保存成功"));
                 }
-                toast(`已写入 English (en-US) 英文名：${finalTitle}（原名未改，词条页刷新可见）`, "ok");
+                if (Object.prototype.hasOwnProperty.call(updates, m.nameFieldName)) m.currentTitle = updates[m.nameFieldName];
+                if (Object.prototype.hasOwnProperty.call(updates, m.overviewFieldName)) m.currentOverview = updates[m.overviewFieldName];
+                m.submitting = false;
+                toast(`已写入 ${m.lang} ${changedLabels.join(" + ")}（原名未改，词条页刷新可见）`, "ok");
+                // 重新拉取最新表单 HTML，避免同语言连续二次提交时沿用旧表单把刚写入的字段冲掉
+                await loadPrimaryFactsForModal(m.lang);
             } catch (err) {
-                toast(`写入英文名失败：${err.message}`, "err");
-            } finally {
-                setLoading(loadingKey, false);
+                if (state.factsModal === m) {
+                    m.submitting = false;
+                    renderFactsModal();
+                }
+                toast(`写入失败：${err.message}`, "err");
             }
+        }
+
+        function extractTmdbJsonError(data) {
+            if (!data || typeof data !== "object") return "";
+            if (data.failure) {
+                const msg = Array.isArray(data.failure.errors)
+                    ? data.failure.errors.join("；")
+                    : (data.failure.message || JSON.stringify(data.failure));
+                return String(msg).slice(0, 220);
+            }
+            if (data.error) return String(typeof data.error === "string" ? data.error : JSON.stringify(data.error)).slice(0, 220);
+            if (data.status_message) return String(data.status_message).slice(0, 220);
+            if (Array.isArray(data.errors) && data.errors.length) return data.errors.join("；").slice(0, 220);
+            if (data.success === false && data.message) return String(data.message).slice(0, 220);
+            return "";
         }
 
         // —— 一键上传海报（搜索浮层 → 当前条目）：任意页面上把来源条目的海报直传到 TMDB ——
@@ -6121,10 +6801,13 @@
                 // 200 但非 JSON（WAF/登录页）时不能当成功
                 throw new Error(`响应异常（HTTP ${response.status}，非 JSON），可能已退出登录`);
             }
-            if (response.status === 401 || response.status === 403) throw new Error(`未登录或无权限（HTTP ${response.status}）`);
-            if (data && data.failure) {
-                const errors = Array.isArray(data.failure.errors) ? data.failure.errors.join("；") : JSON.stringify(data.failure);
-                throw new Error(`TMDB 校验失败：${String(errors).slice(0, 200)}`);
+            const serverDetail = extractTmdbJsonError(data);
+            if (serverDetail) {
+                throw new Error(`TMDB 拒绝（HTTP ${response.status}）：${serverDetail}`);
+            }
+            if (response.status === 401 || response.status === 403) {
+                const snippet = text && text !== "{}" ? `：${text.slice(0, 140)}` : "";
+                throw new Error(`未登录或无权限（HTTP ${response.status}${snippet}）`);
             }
             if (!response.ok) throw new Error(`HTTP ${response.status} ${text.slice(0, 120)}`);
             if (!data || data.success !== true) throw new Error("TMDB 未确认上传成功（响应缺少 success 标记）");
@@ -6275,22 +6958,27 @@
                 body: formData
             });
             const text = await response.text();
-            if (response.status === 401 || response.status === 403) {
-                const err = new Error(`未登录或无权限（HTTP ${response.status}）`);
-                err.auth = true;
-                throw err;
-            }
             let data = null;
             try {
                 data = JSON.parse(text);
             } catch (err) {
+                if (response.status === 401 || response.status === 403) {
+                    const authErr = new Error(`未登录或无权限（HTTP ${response.status}）`);
+                    authErr.auth = true;
+                    throw authErr;
+                }
                 const parseErr = new Error(`响应异常（HTTP ${response.status}，非 JSON），可能已退出登录`);
                 if (response.ok) parseErr.auth = true;
                 throw parseErr;
             }
-            if (data && data.failure) {
-                const errors = Array.isArray(data.failure.errors) ? data.failure.errors.join("；") : JSON.stringify(data.failure);
-                throw new Error(`HTTP ${response.status}：${String(errors).slice(0, 200)}`);
+            const serverDetail = extractTmdbJsonError(data);
+            if (serverDetail) {
+                throw new Error(`HTTP ${response.status}：${serverDetail}`);
+            }
+            if (response.status === 401 || response.status === 403) {
+                const err = new Error(`未登录或无权限（HTTP ${response.status}${text && text !== "{}" ? `：${text.slice(0, 140)}` : ""}）`);
+                err.auth = true;
+                throw err;
             }
             if (!response.ok) throw new Error(`HTTP ${response.status} ${text.slice(0, 200)}`);
             if (!data || data.success !== true) throw new Error("TMDB 未确认上传成功（响应缺少 success 标记）");
@@ -6766,6 +7454,7 @@
                         title: values.title || "",
                         originalTitle: values.originalTitle || "",
                         englishTitle: values.englishTitle || "",
+                        englishOverview: values.englishOverview || "",
                         titleYear: recordTitleYear(rec),
                         originalTitleYear: recordTitleYear(rec, true),
                         date: values.date || "",
@@ -6839,6 +7528,9 @@
                     state.record = null;
                     state.candidates = [];
                     state.recordError = "";
+                    state.enLookupTarget = "";
+                    state.enLookupCandidates = [];
+                    state.enLookupError = "";
                     renderBody();
                     schedulePersistPanelState();
                     toast("已清除来源条目", "ok");
@@ -6854,8 +7546,23 @@
                     location.reload();
                 } else if (action === "record-poster-upload") {
                     await uploadRecordPoster();
-                } else if (action === "record-en-submit") {
-                    await submitEnglishTitleToTmdb(state.record && state.record.englishTitle, "record-en-submit");
+                } else if (action === "record-en-lookup") {
+                    await runEnglishLookup("record");
+                } else if (action === "record-facts-open") {
+                    const rec = state.record || {};
+                    await openPrimaryFactsModal({
+                        enTitle: rec.englishTitle,
+                        enOverview: rec.englishOverview,
+                        zhTitle: rec.title,
+                        zhOverview: rec.overview
+                    });
+                } else if (action === "en-lookup-pick") {
+                    await pickEnglishLookupCandidate(actionEl.dataset.enIdx);
+                } else if (action === "en-lookup-close") {
+                    state.enLookupTarget = "";
+                    state.enLookupCandidates = [];
+                    state.enLookupError = "";
+                    renderBody();
                 } else if (action === "baike-episodes") {
                     await fetchRecordBaikeEpisodes();
                 } else if (action === "baike-eps-copy") {
@@ -6987,8 +7694,16 @@
                     if (!en) return;
                     await tmdbhCopyText(en);
                     toast(`已复制英文名：${en}`, "ok");
-                } else if (action === "site-en-submit") {
-                    await submitEnglishTitleToTmdb(state.siteMeta && state.siteMeta.englishTitle, "site-en-submit");
+                } else if (action === "site-en-lookup") {
+                    await runEnglishLookup("site");
+                } else if (action === "site-facts-open") {
+                    const meta = state.siteMeta || {};
+                    await openPrimaryFactsModal({
+                        enTitle: meta.englishTitle,
+                        enOverview: meta.englishOverview,
+                        zhTitle: meta.title,
+                        zhOverview: meta.overview
+                    });
                 } else if (action === "site-cover-copy") {
                     const cover = state.siteMeta && state.siteMeta.cover;
                     if (!cover) return;
@@ -7276,11 +7991,75 @@
             if (event.target === overlayEl) setOpen(false);
         });
 
+        // 面板内双语写入译名/简介弹窗的事件绑定（stopPropagation 避免冒泡到 overlayEl）
+        modalEl.addEventListener("click", async (event) => {
+            event.stopPropagation();
+            const actionEl = event.target.closest("[data-action]");
+            if (!actionEl) return;
+            const action = actionEl.dataset.action;
+            if (action === "facts-backdrop") {
+                if (event.target === actionEl && state.factsModal && !state.factsModal.submitting) {
+                    state.factsModal = null;
+                    renderFactsModal();
+                }
+            } else if (action === "facts-close") {
+                if (state.factsModal && !state.factsModal.submitting) {
+                    state.factsModal = null;
+                    renderFactsModal();
+                }
+            } else if (action === "facts-lang") {
+                await loadPrimaryFactsForModal(actionEl.dataset.lang);
+            } else if (action === "facts-submit") {
+                await submitPrimaryFactsModal();
+            }
+        });
+        modalEl.addEventListener("input", (event) => {
+            event.stopPropagation();
+            const m = state.factsModal;
+            if (!m) return;
+            const field = event.target.dataset && event.target.dataset.factsField;
+            if (field === "draftTitle") {
+                m.draftTitle = event.target.value;
+                if (m.draftTitle.trim() && !m.writeTitle) {
+                    m.writeTitle = true;
+                    const cb = modalEl.querySelector('[data-facts-field="writeTitle"]');
+                    if (cb) cb.checked = true;
+                }
+            } else if (field === "draftOverview") {
+                m.draftOverview = event.target.value;
+                if (m.draftOverview.trim() && !m.writeOverview) {
+                    m.writeOverview = true;
+                    const cb = modalEl.querySelector('[data-facts-field="writeOverview"]');
+                    if (cb) cb.checked = true;
+                }
+            }
+        });
+        modalEl.addEventListener("change", (event) => {
+            event.stopPropagation();
+            const m = state.factsModal;
+            if (!m) return;
+            const field = event.target.dataset && event.target.dataset.factsField;
+            if (field === "writeTitle") {
+                m.writeTitle = Boolean(event.target.checked);
+                renderFactsModal();
+            } else if (field === "writeOverview") {
+                m.writeOverview = Boolean(event.target.checked);
+                renderFactsModal();
+            }
+        });
+
         // —— 全局快捷键 ——
         document.addEventListener("keydown", (event) => {
             // 输入法组字期的按键（Esc 取消候选词、回车选字，macOS 会带真实 key + isComposing）不算快捷键，
             // 否则在面板输入框打中文一按 Esc 整个浮层就被关掉
             if (event.isComposing || event.keyCode === 229) return;
+            if (event.key === "Escape" && state.factsModal) {
+                if (!state.factsModal.submitting) {
+                    state.factsModal = null;
+                    renderFactsModal();
+                }
+                return;
+            }
             if (event.key === "Escape" && overlayEl.classList.contains("open")) {
                 setOpen(false);
             }
@@ -7295,6 +8074,10 @@
         root.addEventListener("keydown", (event) => {
             if (event.isComposing || event.keyCode === 229) return; // 组字期回车是选字，不触发快捷解析
             if ((event.ctrlKey || event.metaKey) && event.key === "Enter") {
+                if (state.factsModal) {
+                    submitPrimaryFactsModal();
+                    return;
+                }
                 const action = state.view === "episodes" ? "parse-episodes" : state.sourceTab === "text" ? "parse-entry" : "source-search";
                 const btn = bodyEl.querySelector(`[data-action="${action}"]`);
                 if (btn) btn.click();

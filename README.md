@@ -18,6 +18,11 @@
 
 ## 更新日志
 
+### v1.0.13
+- **修复 TMDB 海报与剧照直传（`POST /image`）报 `HTTP 403`**：适配 TMDB 为 `kendoUpload` 新增的 `authenticity_token` CSRF 校验，自动提取并随 multipart 表单与 `X-CSRF-Token` 请求头提交（涵盖电影/剧集/季海报、图片页直传与单集剧照）。
+- **修复电影页「⬆ 写入译名/简介」读取 `en-US` 报 `HTTP 500` 及字段映射**：电影改走 `/movie/{id}/edit?language={lang}`（不带 `translate=true`），适配电影原名 `title` 与翻译片名 `{lang}_translated_title`（如 `en_US_translated_title`）。
+- **修复 YouTube 英文简介误抓频道广告/时间戳**：YouTube 描述改为严格仅提取带 `Synopsis:` / `Plot:` 等明确标题的英文简介段（支持下一行多行，如华策 `►Synopsis：`），彻底过滤时间戳与频道/APP/社媒推广语。
+
 ### v1.0.12
 - **新增全局多源「🔍 查英文名」**（豆瓣 / 百度百科 / 流媒体 / IMDb / 粘贴文本来源卡 & 季编辑器平台信息卡均可用）：
   - 豆瓣与百度百科详情载入时自动从「又名 / 原名 / 外文名」识别英文名；

@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         TMDB 助手（续更维护版）
 // @namespace    https://github.com/gi29734401/tmdb-helper
-// @version      1.0.12
+// @version      1.0.13
 // @description  基于原「TMDB 助手 v1.0.2」（MIT 协议）分叉续更：在 themoviedb.org 提供轻量搜索浮层（豆瓣 / 百度百科 / IMDb / 粘贴文本）、海报直传、季编辑器批量单集（灵活排期 + 过滤词剔除重编号 + 平台抓分集 + 分集缩略图抓取/去黑边/裁切/直传）、图片上传页直传及剧集组管理。
 // @author       weige146 (原作者), gi29734401
 // @license      MIT
@@ -33,6 +33,17 @@
      *   分叉并继续维护（原仓库已移除油猴版，转向 tmdb-editor-skill）。
      *
      * 更新日志（续更维护版）：
+     * - v1.0.13：
+     *   1) 修复 TMDB 海报与剧照直传（POST /image）报 HTTP 403「Something went wrong with your request」：
+     *      TMDB 近期为 kendoUpload 新增了 authenticity_token 校验；现从 kendoUpload 配置（及页面
+     *      csrf-token / authenticity_token）自动提取并随 multipart 表单与 X-CSRF-Token 头一并提交
+     *      （同时修复电影海报、剧集/季海报、图片页手动直传与单集剧照上传）。
+     *   2) 修复电影页「⬆ 写入译名/简介」读取 en-US 编辑页报 HTTP 500 及字段名不匹配的问题：
+     *      电影改为请求 /movie/{id}/edit?language={lang}（不带 translate=true），并适配电影原名字段
+     *      title 与翻译片名字段 {lang}_translated_title（如 en_US_translated_title）。
+     *   3) 修复 YouTube 英文简介误抓优酷等频道广告/时间戳（如「00:00 youku.tv」「Thank you for
+     *      subscribing」）的问题：YouTube 简介提取改为严格仅匹配带 Synopsis:/Plot: 等明确标题的英文
+     *      简介段（兼容换行段落如 ►Synopsis：），并全面过滤时间戳与频道/APP/社媒推广语。
      * - v1.0.12：
      *   1) 新增全局多源「🔍 查英文名」功能（豆瓣 / 百度百科 / 流媒体 / IMDb / 粘贴文本来源卡及季编辑器
      *      平台信息卡均可用）：
@@ -774,19 +785,35 @@
             .join("\n");
     }
 
-    // 图片上传页内嵌的 kendo Upload 配置：media_id(bson)/media_type/type → 供面板直传 POST /image
-    // media_type/type 只在 media_id 邻近的配置窗口内找，避免误抓页面上其它 ajax 的 type: 'POST'
+    // 图片上传页内嵌的 kendo Upload 配置：media_id(bson)/media_type/type/authenticity_token → 供面板直传 POST /image
+    // 优先在 kendoUpload 块内定位，避免被页面更靠前的其他 media_id 误匹配；并提取 CSRF authenticity_token
     function parseImageUploadConfig(html) {
         const text = String(html || "");
-        const mediaIdMatch = text.match(/media_id:\s*['"]([a-f0-9]{12,40})['"]/);
+        const kendoIdx = text.indexOf("kendoUpload");
+        const searchStart = kendoIdx >= 0 ? kendoIdx : 0;
+        let mediaIdMatch = text.slice(searchStart).match(/media_id:\s*['"]([a-f0-9]{12,40})['"]/);
+        let baseIdx = mediaIdMatch ? searchStart + mediaIdMatch.index : -1;
+        if (!mediaIdMatch && kendoIdx >= 0) {
+            mediaIdMatch = text.match(/media_id:\s*['"]([a-f0-9]{12,40})['"]/);
+            baseIdx = mediaIdMatch ? mediaIdMatch.index : -1;
+        }
         if (!mediaIdMatch) return null;
-        const scope = text.slice(mediaIdMatch.index, mediaIdMatch.index + 400);
+        const scope = text.slice(baseIdx, baseIdx + 600);
         const mediaType = scope.match(/media_type:\s*['"]([^'"]+)['"]/);
         const type = scope.match(/(?:^|[^\w])type:\s*['"]([^'"]+)['"]/);
+        const tokenInScope = scope.match(/authenticity_token:\s*['"]([^'"]+)['"]/);
+        const metaToken = text.match(/<meta\s+[^>]*name=['"]csrf-token['"][^>]*content=['"]([^'"]+)['"]/i)
+            || text.match(/<meta\s+[^>]*content=['"]([^'"]+)['"][^>]*name=['"]csrf-token['"]/i);
+        const inputToken = text.match(/name=['"]authenticity_token['"][^>]*value=['"]([^'"]+)['"]/i);
+        const authenticityToken = (tokenInScope && tokenInScope[1])
+            || (metaToken && metaToken[1])
+            || (inputToken && inputToken[1])
+            || "";
         return {
             mediaId: mediaIdMatch[1],
             mediaType: mediaType ? mediaType[1] : "",
-            type: type && /^(poster|backdrop|logo|still)$/.test(type[1]) ? type[1] : "poster"
+            type: type && /^(poster|backdrop|logo|still)$/.test(type[1]) ? type[1] : "poster",
+            authenticityToken
         };
     }
 
@@ -3165,31 +3192,61 @@
         return "";
     }
 
-    // 从 YouTube 视频描述 / iq.com 简介中提取干净的英文剧情简介（过滤关注/下载/外链/标签与中文段落）
-    function extractEnglishOverviewFromText(text) {
+    const TMDBH_EN_BOILERPLATE_RE = /https?:\/\/\S+|youtu\.be|bit\.ly|\b(?:youku\.tv|iq\.com|wetv\.vip|mgtv\.com|youtube\.com)\b|thank\s+you\s+for\s+subscribing|youtube\s+channel|social\s+media|keep\s+pace\s+with|latest\s+and\s+hottest|download\s+.*\bapp\b|early\s+access|is\s+now\s+available|official\s+channel|subscribe\s*(?:now|to|here|youku|our)|join\s+.*\bmembership|full\s+eps?\s+playlist|all\s+rights\s+reserved|click\s+(?:here|the\s+link|to)|follow\s+(?:us|our)|watch\s+more|free\s+episodes?|get\s+(?:the\s+)?(?:iqiyi|wetv|youku)?\s*app/i;
+
+    function isCleanEnglishOverviewLine(line) {
+        const clean = String(line || "").replace(/#[^\s]+/g, "").replace(/\s+/g, " ").trim();
+        if (clean.length < 35) return "";
+        if (/^\d{1,2}:\d{2}(?::\d{2})?\b/.test(clean)) return "";
+        if (/^[@#►▸▶★☆💖🔥🤗👉💡👖🥰💞🥎▶]/.test(clean)) return "";
+        if (TMDBH_EN_BOILERPLATE_RE.test(clean)) return "";
+        const cjkCount = (clean.match(/[\u3400-\u9FFF\u3040-\u30FF\uAC00-\uD7AF]/g) || []).length;
+        const latinCount = (clean.match(/[A-Za-z]/g) || []).length;
+        if (latinCount < 30 || cjkCount / Math.max(1, clean.length) > 0.12) return "";
+        return clean;
+    }
+
+    // 从 YouTube 视频描述 / iq.com 简介中提取干净的英文剧情简介
+    // opts.requireHeader=true（用于 YouTube 描述）：仅提取明确 Synopsis:/Plot: 段落（支持下一行多行），杜绝抓到频道广告/时间戳
+    function extractEnglishOverviewFromText(text, opts) {
         const raw = String(text || "").replace(/\r\n?/g, "\n").trim();
         if (!raw) return "";
-        const lines = raw.split("\n").map((line) => line.trim()).filter(Boolean);
-        const kept = [];
-        let explicitSyn = "";
-        for (const line of lines) {
-            if (/https?:\/\/\S+|youtu\.be|bit\.ly/i.test(line)) continue;
-            if (/^(?:subscribe|click\s+(?:here|the\s+link|to)|download|follow\s+us|join\s+membership|watch\s+more|free\s+episodes?|#)/i.test(line)) continue;
-            const synMatch = line.match(/^(?:synopsis|plot|story|summary|introduction|description)\s*[:：]\s*(.+)$/i);
-            const candidate = synMatch ? synMatch[1].trim() : line;
-            const clean = candidate.replace(/#[^\s]+/g, "").replace(/\s+/g, " ").trim();
-            if (clean.length < 35) continue;
-            const cjkCount = (clean.match(/[\u3400-\u9FFF\u3040-\u30FF\uAC00-\uD7AF]/g) || []).length;
-            const latinCount = (clean.match(/[A-Za-z]/g) || []).length;
-            if (latinCount < 30 || cjkCount / Math.max(1, clean.length) > 0.12) continue;
-            if (synMatch && !explicitSyn) {
-                explicitSyn = clean;
-                break;
+        const requireHeader = Boolean(opts && opts.requireHeader);
+        const lines = raw.split("\n");
+        const headerRe = /^[►▸▶★☆•·\-\[\]【】《》\s]*(?:synopsis|plot(?:\s+summary)?|story(?:\s+line)?|summary|introduction|about\s+the\s+(?:drama|movie|show|series))\s*[:：]\s*(.*)$/i;
+        for (let i = 0; i < lines.length; i++) {
+            const line = lines[i].trim();
+            const m = line.match(headerRe);
+            if (!m) continue;
+            const collected = [];
+            const inline = isCleanEnglishOverviewLine(m[1]);
+            if (inline) collected.push(inline);
+            for (let j = i + 1; j < lines.length; j++) {
+                const next = lines[j].trim();
+                if (!next) {
+                    if (collected.length) break;
+                    continue;
+                }
+                if (/^[►▸▶★☆💖🔥🤗👉💡👖🥰💞🥎@#]/.test(next) || headerRe.test(next)) break;
+                const clean = isCleanEnglishOverviewLine(next);
+                if (!clean) {
+                    if (collected.length) break;
+                    continue;
+                }
+                collected.push(clean);
+                if (collected.join("\n").length >= 800) break;
             }
+            if (collected.length) return collected.join("\n").slice(0, 1000);
+        }
+        if (requireHeader) return "";
+        const kept = [];
+        for (const rawLine of lines) {
+            const clean = isCleanEnglishOverviewLine(rawLine);
+            if (!clean) continue;
             kept.push(clean);
             if (kept.join("\n").length >= 700) break;
         }
-        const out = (explicitSyn || kept.join("\n")).trim();
+        const out = kept.join("\n").trim();
         return out.length >= 35 ? out.slice(0, 1000) : "";
     }
 
@@ -3359,7 +3416,7 @@
         if (!m) return "";
         try {
             const desc = JSON.parse(`"${m[1]}"`);
-            return extractEnglishOverviewFromText(desc);
+            return extractEnglishOverviewFromText(desc, { requireHeader: true });
         } catch (err) {
             return "";
         }
@@ -6146,8 +6203,14 @@
             m.error = "";
             renderFactsModal();
             try {
-                const editUrl = `/${m.target.mediaType}/${m.target.id}/edit?translate=true&language=${encodeURIComponent(targetLang)}`;
-                const editResp = await fetch(editUrl, { credentials: "same-origin" });
+                // 实测：电影页带 translate=true 会返回 HTTP 500，需使用 /movie/{id}/edit?language={lang}；剧集页用 translate=true，遇 500 自动回退无 translate
+                const primaryUrl = m.target.mediaType === "movie"
+                    ? `/movie/${m.target.id}/edit?language=${encodeURIComponent(targetLang)}`
+                    : `/${m.target.mediaType}/${m.target.id}/edit?translate=true&language=${encodeURIComponent(targetLang)}`;
+                let editResp = await fetch(primaryUrl, { credentials: "same-origin" });
+                if (editResp.status >= 500 && primaryUrl.includes("translate=true")) {
+                    editResp = await fetch(`/${m.target.mediaType}/${m.target.id}/edit?language=${encodeURIComponent(targetLang)}`, { credentials: "same-origin" });
+                }
                 if (state.factsModal !== m || m.lang !== targetLang) return;
                 if (editResp.status === 401 || editResp.status === 403) {
                     throw new Error(`未登录或无编辑权限（HTTP ${editResp.status}）`);
@@ -6162,12 +6225,13 @@
                     throw new Error("未找到 #primary_facts_form（可能已退出登录或触发安全验证）");
                 }
                 const langKey = targetLang.replace("-", "_");
-                const nameField = form.querySelector(`input[name="${langKey}_name"], input[name="${langKey}_title"]`);
+                // 电影实测字段：title（原名）、{lang}_translated_title、{lang}_overview；剧集实测字段：original_name、{lang}_name、{lang}_overview
+                const nameField = form.querySelector(`input[name="${langKey}_translated_title"], input[name="${langKey}_name"], input[name="${langKey}_title"]`);
                 const overviewField = form.querySelector(`textarea[name="${langKey}_overview"]`);
                 if (!nameField && !overviewField) {
-                    throw new Error(`未在表单中找到 ${langKey}_name / ${langKey}_title / ${langKey}_overview 字段`);
+                    throw new Error(`未在表单中找到 ${langKey}_translated_title / ${langKey}_name / ${langKey}_overview 字段`);
                 }
-                const origField = form.querySelector('input[name="original_name"], input[name="original_title"]');
+                const origField = form.querySelector('input[name="original_name"], input[name="original_title"], input[name="title"]');
                 const originalName = origField ? String(origField.value || "").trim() : "";
                 const currentTitle = nameField ? String(nameField.value || "").trim() : "";
                 const currentOverview = overviewField ? String(overviewField.value || "").trim() : "";
@@ -6393,7 +6457,12 @@
                 const target = await resolvePosterUploadTarget();
                 // 本功能只传海报：media_id/media_type 用页面配置，type 固定 poster
                 // （背景图页等复用同一 media_id，传海报同样有效）
-                const posterTarget = { mediaId: target.mediaId, mediaType: target.mediaType, type: "poster" };
+                const posterTarget = {
+                    mediaId: target.mediaId,
+                    mediaType: target.mediaType,
+                    type: "poster",
+                    authenticityToken: target.authenticityToken || ""
+                };
                 // 豆瓣/百科小图升级原图、TMDB 小图变体升级 original，否则过不了 TMDB 最低分辨率
                 const rawUrl = upgradeBaikePosterUrl(String(rec.poster || "").trim());
                 const url = upgradeDoubanPosterUrl(rawUrl).replace(/(image\.tmdb\.org\/t\/p\/)(?:w\d+|h\d+|original)\//, "$1original/");
@@ -6781,17 +6850,50 @@
             return { file: outFile, width: transform.width, height: transform.height, notes };
         }
 
-        // 直传：multipart POST /image（与官方 kendo Upload autoUpload 同契约）
+        // 读取当前页面的 CSRF authenticity_token（供 POST /image 兜底）
+        function readPageCsrfToken() {
+            const meta = document.querySelector('meta[name="csrf-token"]');
+            if (meta && meta.getAttribute("content")) return String(meta.getAttribute("content")).trim();
+            const input = document.querySelector('input[name="authenticity_token"]');
+            if (input && input.value) return String(input.value).trim();
+            const cfg = readUploadConfig();
+            return (cfg && cfg.authenticityToken) || "";
+        }
+
+        let stillCsrfTokenCache = "";
+        async function resolveStillCsrfToken(episodeNumber) {
+            const local = readPageCsrfToken();
+            if (local) return local;
+            if (stillCsrfTokenCache) return stillCsrfTokenCache;
+            if (pageContext.tvId != null) {
+                try {
+                    const epUrl = episodeStillsPageUrl(pageContext.tvId, effectiveSeason(), episodeNumber || 1);
+                    const html = await fetch(epUrl, { credentials: "same-origin" }).then((r) => (r.ok ? r.text() : ""));
+                    const cfg = parseImageUploadConfig(html);
+                    if (cfg && cfg.authenticityToken) {
+                        stillCsrfTokenCache = cfg.authenticityToken;
+                        return stillCsrfTokenCache;
+                    }
+                } catch (err) { /* 继续无 token 尝试 */ }
+            }
+            return "";
+        }
+
+        // 直传：multipart POST /image（与官方 kendo Upload autoUpload 同契约，带 authenticity_token CSRF 校验）
         async function uploadPosterFile(file, config) {
+            const token = String((config && config.authenticityToken) || readPageCsrfToken() || "").trim();
             const formData = new FormData();
             formData.append("upload_files", file, file.name);
             formData.append("media_id", config.mediaId);
             formData.append("media_type", config.mediaType);
             formData.append("type", config.type);
             formData.append("translate", "false");
+            if (token) formData.append("authenticity_token", token);
+            const headers = { "X-Requested-With": "XMLHttpRequest", "Accept": "application/json" };
+            if (token) headers["X-CSRF-Token"] = token;
             const response = await fetch("/image", {
                 method: "POST",
-                headers: { "X-Requested-With": "XMLHttpRequest", "Accept": "application/json" },
+                headers,
                 credentials: "same-origin",
                 body: formData
             });
@@ -6948,12 +7050,16 @@
             const bson = state.existingIndex[episodeNumber] && state.existingIndex[episodeNumber].bson_id;
             if (!bson) throw new Error("该集还没有 bson_id：请先提交分集（或稍后重试，索引会自动刷新）");
             const fields = buildStillUploadFields(bson);
+            const token = await resolveStillCsrfToken(episodeNumber);
             const formData = new FormData();
             formData.append("upload_files", prepared.file, prepared.file.name);
             for (const [key, value] of Object.entries(fields)) formData.append(key, value);
+            if (token) formData.append("authenticity_token", token);
+            const headers = { "X-Requested-With": "XMLHttpRequest", "Accept": "application/json" };
+            if (token) headers["X-CSRF-Token"] = token;
             const response = await fetch("/image", {
                 method: "POST",
-                headers: { "X-Requested-With": "XMLHttpRequest", "Accept": "application/json" },
+                headers,
                 credentials: "same-origin",
                 body: formData
             });

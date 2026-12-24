@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         TMDB 助手（续更维护版）
 // @namespace    https://github.com/gi29734401/tmdb-helper
-// @version      1.0.17
+// @version      1.0.18
 // @description  基于原「TMDB 助手 v1.0.2」（MIT 协议）分叉续更：在 themoviedb.org 提供轻量搜索浮层（豆瓣 / 百度百科 / IMDb / 粘贴文本）、海报直传、季编辑器批量单集（灵活排期 + 过滤词剔除重编号 + 平台抓分集 + 分集缩略图抓取/去黑边/裁切/直传）、图片上传页直传及剧集组管理。
 // @author       weige146 (原作者), gi29734401
 // @license      MIT
@@ -33,6 +33,13 @@
      *   分叉并继续维护（原仓库已移除油猴版，转向 tmdb-editor-skill）。
      *
      * 更新日志（续更维护版）：
+     * - v1.0.18：
+     *   1) 关键词直搜新增「爱奇艺国内站（iqiyi.com）」与「芒果TV（mgtv.com）」：
+     *      - 全局「搜索 → 流媒体」与季编辑器「抓平台分集」输入剧名升级为 爱奇艺 + 芒果TV +
+     *        爱奇艺国际(iq.com) + 红果短剧 + B站番剧 五源并行搜索并均衡合并候选（国内爱奇艺排在最前，
+     *        可直接抓国内完整正片分集并自动补国际站英文名）。
+     *   2) 修复爱奇艺国际站（iq.com）查询受浏览器中文 Cookie 影响返回中文标题的问题（改用匿名无
+     *      Cookie 请求确保 lang=en_us 稳定返回英文片名）。
      * - v1.0.17：
      *   1) 优化季编辑器按钮分组与防误触体验：
      *      - 「解析列表 / 📋 剪贴板」移回「粘贴分集列表」文本框与过滤词下方，不再紧贴流媒体链接框；
@@ -3119,6 +3126,84 @@
         }).filter((item) => item && item.id);
     }
 
+    // 爱奇艺国内站关键词搜索（mesh.if.iqiyi.com/portal/lw/search/homePageV3）：过滤原创短视频与片花，仅保留正片专辑
+    function mapIqiyiDomesticSearchResults(data) {
+        const templates = data && data.data && Array.isArray(data.data.templates) ? data.data.templates : [];
+        const out = [];
+        const seen = new Set();
+        for (const tpl of templates) {
+            const ai = tpl && tpl.albumInfo && typeof tpl.albumInfo === "object" ? tpl.albumInfo : null;
+            if (!ai) continue;
+            const rawUrl = String(ai.pageUrl || ai.playUrl || "").trim();
+            if (!/iqiyi\.com\/(?:a_|v_|lib\/m_)/i.test(rawUrl) || /playertype=immersiveShort/i.test(rawUrl)) continue;
+            const channel = String(ai.channel || "").trim();
+            if (!/(?:电视剧|电影|动漫|综艺|纪录片|儿童|短剧|网剧|网络电影)|,(?:1|2|3|4|6|15|31)(?:$|\D)/.test(channel)) continue;
+            const title = String(ai.title || "").replace(/<[^>]+>/g, "").trim();
+            if (!title || /(?:预告|片花|花絮)$/.test(title)) continue;
+            const cleanUrl = rawUrl.replace(/^http:\/\//i, "https://").replace(/\?.*$/, "");
+            const id = String(ai.qipuId || cleanUrl);
+            if (seen.has(id)) continue;
+            seen.add(id);
+            const year = parseYearValue(ai.year && typeof ai.year === "object" ? ai.year.value : ai.year);
+            const rawImg = normalizeIqiyiProtocol(ai.img || "");
+            const cover = upgradeIqiyiImageUrl(rawImg, null, "portrait");
+            const brief = String((ai.brief && typeof ai.brief === "object" ? ai.brief.value : ai.brief) || ai.introduction || "").trim();
+            const chnLabel = channel.split(",")[0].trim();
+            out.push({
+                platform: "iqiyi-cn",
+                platformName: "爱奇艺",
+                id,
+                url: cleanUrl,
+                title,
+                year,
+                episodeCnt: 0,
+                cover,
+                coverFallback: rawImg && rawImg !== cover ? rawImg : "",
+                intro: [chnLabel, brief].filter(Boolean).join(" · ")
+            });
+        }
+        return out;
+    }
+
+    // 芒果TV 关键词搜索（mobileso.bz.mgtv.com/pc/suggest/v1）
+    function mapMgtvSearchResults(data) {
+        const list = data && data.data && Array.isArray(data.data.suggest) ? data.data.suggest : [];
+        const out = [];
+        const seen = new Set();
+        for (const item of list) {
+            if (!item || typeof item !== "object") continue;
+            let url = String(item.url || "").trim();
+            if (url) {
+                if (/^\/\//.test(url)) url = `https:${url}`;
+                else if (/^\//.test(url)) url = `https://www.mgtv.com${url}`;
+                url = url.replace(/^http:\/\//i, "https://").replace(/\?.*$/, "");
+            } else if (Number(item.cid) > 0) {
+                url = `https://www.mgtv.com/h/${Number(item.cid)}.html`;
+            }
+            if (!/mgtv\.com\/(?:b|h)\/\d+/i.test(url)) continue;
+            const cid = parseMgtvCollectionId(url);
+            if (!cid || seen.has(cid)) continue;
+            seen.add(cid);
+            const title = String(item.title || item.showTitle || item.hit || "").replace(/<[^>]+>/g, "").trim();
+            if (!title) continue;
+            const cover = String(item.img || item.cover || "").trim().replace(/^http:\/\//i, "https://").replace(/^\/\//, "https://");
+            const typeLabel = String(item.typeName || "").trim();
+            const desc = String(item.desc || item.subtitle || "").trim();
+            out.push({
+                platform: "mgtv",
+                platformName: "芒果TV",
+                id: cid,
+                url,
+                title,
+                year: parseYearValue(item.year || ""),
+                episodeCnt: 0,
+                cover,
+                intro: [typeLabel, desc].filter(Boolean).join(" · ")
+            });
+        }
+        return out;
+    }
+
     // 国内爱奇艺 → iq.com 国际站英文名严格核对匹配器（按导演/主演数字 ID + 年份 + 频道防同名错配）
     function matchIqComSearchCandidate(candidates, ref) {
         const list = Array.isArray(candidates) ? candidates : [];
@@ -3495,16 +3580,29 @@
         }
     }
 
-    async function tmdbhSiteGetText(url, userAgent, extraHeaders) {
+    async function tmdbhSiteGetText(url, userAgent, extraHeaders, extraOptions) {
         const headers = Object.assign({ "User-Agent": userAgent || TMDBH_SITE_UA, "Accept": "text/html,*/*" }, extraHeaders || {});
-        const response = await tmdbhGmRequest({ method: "GET", url, headers, timeout: 25000 });
+        const response = await tmdbhGmRequest(Object.assign({ method: "GET", url, headers, timeout: 25000 }, extraOptions || {}));
         if (response.status >= 400) throw new Error(`页面返回 HTTP ${response.status}`);
         return response.responseText;
     }
 
+    async function tmdbhSearchIqiyiDomestic(keyword) {
+        const url = `https://mesh.if.iqiyi.com/portal/lw/search/homePageV3?key=${encodeURIComponent(keyword)}&pageNum=1&pageSize=8`;
+        const data = await tmdbhSiteGetJSON(url);
+        return mapIqiyiDomesticSearchResults(data);
+    }
+
+    async function tmdbhSearchMgtv(keyword) {
+        const url = `https://mobileso.bz.mgtv.com/pc/suggest/v1?q=${encodeURIComponent(keyword)}`;
+        const data = await tmdbhSiteGetJSON(url);
+        return mapMgtvSearchResults(data);
+    }
+
     async function tmdbhSearchIqCom(keyword) {
         const url = `https://www.iq.com/search?query=${encodeURIComponent(keyword)}&lang=en_us`;
-        const html = await tmdbhSiteGetText(url, TMDBH_SITE_UA, { "Accept-Language": "en-US,en;q=0.9" });
+        // anonymous: true 避免浏览器里已存的 iq.com 中文语言 Cookie 覆盖 ?lang=en_us
+        const html = await tmdbhSiteGetText(url, TMDBH_SITE_UA, { "Accept-Language": "en-US,en;q=0.9" }, { anonymous: true });
         return mapIqComSearchResults(html);
     }
 
@@ -3720,7 +3818,7 @@
                 if (isIntl) {
                     // iq.com/album/... 页面 SSR 自带 albumId 与 videoAlbumInfo；iq.com/play/... 若为 SPA 壳则按共享短码查国内 SSR 页
                     try {
-                        const intlHtml = await tmdbhSiteGetText(url, TMDBH_SITE_UA, { "Accept-Language": "en-US,en;q=0.9" });
+                        const intlHtml = await tmdbhSiteGetText(url, TMDBH_SITE_UA, { "Accept-Language": "en-US,en;q=0.9" }, { anonymous: true });
                         albumId = extractIqiyiAlbumId(url, intlHtml);
                         intlPageMeta = parseIqComAlbumNextData(intlHtml);
                         if (!albumId && intlPageMeta && intlPageMeta.albumId) albumId = intlPageMeta.albumId;
@@ -5012,7 +5110,7 @@
             if (tab === "imdb") return "输入 tt 编号：经 TMDB find 反查条目（可直接反查豆瓣）";
             if (tab === "text") return "「标题：xxx / 年份：2024 / 简介：……」或「标题 | 年份 | 简介」均可";
             if (tab === "baike") return "支持 关键词 / 百科条目链接（baike.baidu.com/item/…），载入后可一键抓分集剧情、上传海报";
-            if (tab === "streaming") return "粘贴 爱奇艺/iq.com/腾讯/WeTV/优酷/youku.tv/B站/bilibili.tv/芒果/红果 链接（电影与剧集均支持），或输剧名搜爱奇艺国际+红果+B站";
+            if (tab === "streaming") return "粘贴 爱奇艺/iq.com/腾讯/WeTV/优酷/youku.tv/B站/bilibili.tv/芒果/红果 链接（电影与剧集均支持），或输剧名搜爱奇艺+芒果+iq.com+红果+B站";
             const adapter = sources.get(tab);
             return (adapter && adapter.hint) || "自定义数据源（registerDataSource 注册）";
         }
@@ -5450,7 +5548,7 @@
                             <button class="tmdbh-btn ${isLoading("ep-clipboard") ? "loading" : ""}" data-action="ep-clipboard" ${isLoading("ep-clipboard") ? "disabled" : ""} title="读取剪贴板内容并解析">📋 剪贴板</button>
                         </div>
                         <hr class="tmdbh-divider">
-                        <label class="tmdbh-field">或粘贴流媒体平台剧集页链接抓分集（B站 / bilibili.tv / 爱奇艺 / iq.com / 腾讯 / WeTV / 芒果TV / 优酷 / youku.tv / 红果短剧）；直接输入剧名则并行搜索爱奇艺国际 + 红果 + B站
+                        <label class="tmdbh-field">或粘贴流媒体平台剧集页链接抓分集（B站 / bilibili.tv / 爱奇艺 / iq.com / 腾讯 / WeTV / 芒果TV / 优酷 / youku.tv / 红果短剧）；直接输入剧名则并行搜索爱奇艺 + 芒果TV + iq.com + 红果 + B站
                             <input data-role="site-url" value="${tmdbhEscAttr(state.siteUrlQuery)}" placeholder="剧名搜索：如 凡人修仙传 ｜ 链接：iqiyi.com / iq.com / wetv.vip / youku.tv / bilibili.tv …">
                         </label>
                         <div class="tmdbh-row" style="margin-top:6px;">
@@ -5857,9 +5955,9 @@
                     toast(`已按 tmdbid 载入：${record.title}`, "ok");
                     return;
                 }
-                // 流媒体平台：贴链接直接抓完整条目信息（电影/剧集均支持），输关键词则并行搜爱奇艺国际(iq.com) + 红果 + B站
+                // 流媒体平台：贴链接直接抓完整条目信息（电影/剧集均支持），输关键词则五源并行搜爱奇艺 + 芒果TV + iq.com + 红果 + B站
                 if (tab === "streaming") {
-                    if (!query) throw new Error("请粘贴流媒体平台链接，或输入片名搜索爱奇艺国际 / 红果 / B站");
+                    if (!query) throw new Error("请粘贴流媒体平台链接，或输入片名搜索爱奇艺 / 芒果TV / iq.com / 红果 / B站");
                     const urlMatch = query.match(/https?:\/\/\S+/i);
                     if (urlMatch) {
                         const targetUrl = urlMatch[0];
@@ -5874,7 +5972,9 @@
                         toast(`已从「${site.name}」载入：${record.title}${record.englishTitle ? `（${record.englishTitle}）` : ""}`, "ok");
                         return;
                     }
-                    const [iqCom, hongguo, bili] = await Promise.allSettled([
+                    const [iqCn, mgtv, iqCom, hongguo, bili] = await Promise.allSettled([
+                        tmdbhSearchIqiyiDomestic(query),
+                        tmdbhSearchMgtv(query),
                         tmdbhSearchIqCom(query),
                         (async () => {
                             const html = await tmdbhSiteGetText(`https://hongguoduanju.com/search/${encodeURIComponent(query)}`);
@@ -5886,13 +5986,15 @@
                         (async () => mapBilibiliSearchResults(await tmdbhBiliSearchJSON(query)))()
                     ]);
                     const merged = mergeSiteSearchCandidates([
+                        iqCn.status === "fulfilled" ? iqCn.value : [],
+                        mgtv.status === "fulfilled" ? mgtv.value : [],
                         iqCom.status === "fulfilled" ? iqCom.value : [],
                         hongguo.status === "fulfilled" ? hongguo.value : [],
                         bili.status === "fulfilled" ? bili.value : []
-                    ], 12, 4);
+                    ], 15, 3);
                     state.candidates = merged.map((item) => createUnifiedRecord({
                         source: "streaming",
-                        platformName: item.platformName || (item.platform === "bilibili" ? "哔哩哔哩" : item.platform === "iqiyi" ? "爱奇艺国际" : "红果短剧"),
+                        platformName: item.platformName || (item.platform === "bilibili" ? "哔哩哔哩" : item.platform === "iqiyi" ? "爱奇艺国际" : item.platform === "iqiyi-cn" ? "爱奇艺" : item.platform === "mgtv" ? "芒果TV" : "红果短剧"),
                         sourceId: item.id,
                         url: item.url || (item.platform === "bilibili"
                             ? `https://www.bilibili.com/bangumi/play/ss${item.id}`
@@ -5909,11 +6011,13 @@
                     }));
                     renderBody();
                     const parts = [];
+                    if (iqCn.status === "fulfilled" && iqCn.value.length) parts.push(`爱奇艺 ${iqCn.value.length}`);
+                    if (mgtv.status === "fulfilled" && mgtv.value.length) parts.push(`芒果 ${mgtv.value.length}`);
                     if (iqCom.status === "fulfilled" && iqCom.value.length) parts.push(`iq.com ${iqCom.value.length}`);
                     if (hongguo.status === "fulfilled" && hongguo.value.length) parts.push(`红果 ${hongguo.value.length}`);
                     if (bili.status === "fulfilled" && bili.value.length) parts.push(`B站 ${bili.value.length}`);
                     toast(
-                        state.candidates.length ? `流媒体找到 ${state.candidates.length} 个候选（${parts.join(" / ") || "爱奇艺国际 + 红果 + B站"}），点击卡片载入详情` : `没有搜到「${query}」，可直接粘贴爱奇艺/腾讯/优酷/芒果/B站/红果链接抓取`,
+                        state.candidates.length ? `流媒体找到 ${state.candidates.length} 个候选（${parts.join(" / ") || "爱奇艺 + 芒果 + iq.com + 红果 + B站"}），点击卡片载入详情` : `没有搜到「${query}」，可直接粘贴爱奇艺/腾讯/优酷/芒果/B站/红果链接抓取`,
                         state.candidates.length ? "ok" : "err"
                     );
                     return;
@@ -6146,15 +6250,17 @@
             const url = String(rawUrl || "").trim();
             if (!url) throw new Error("请先粘贴平台剧集页链接或剧名");
             const site = matchSiteSource(url);
-            if (!site) throw new Error("没有匹配的平台抓取器（支持：B站/bilibili.tv / 爱奇艺/iq.com / 腾讯/wetv.vip / 芒果TV / 优酷/youku.tv / 红果短剧；输入剧名则搜索爱奇艺国际 + 红果 + B站）");
+            if (!site) throw new Error("没有匹配的平台抓取器（支持：B站/bilibili.tv / 爱奇艺/iq.com / 腾讯/wetv.vip / 芒果TV / 优酷/youku.tv / 红果短剧；输入剧名则搜索爱奇艺 + 芒果 + iq.com + 红果 + B站）");
             const result = await site.fetch(url, { config: configStore.get() });
             recordSiteHistoryEntry({ url, title: result.title || result.englishTitle || "", platform: site.name });
             await applySiteEpisodes(site.name, result);
         }
 
-        // 剧名搜索：爱奇艺国际(iq.com) + 红果短剧 + 哔哩哔哩 并行（三家有公开搜索；其余平台搜索封闭仍走链接抓取）
+        // 剧名搜索：爱奇艺国内 + 芒果TV + 爱奇艺国际(iq.com) + 红果短剧 + 哔哩哔哩 五源并行
         async function searchSiteSources(keyword) {
-            const [iqCom, hongguo, bili] = await Promise.allSettled([
+            const [iqCn, mgtv, iqCom, hongguo, bili] = await Promise.allSettled([
+                tmdbhSearchIqiyiDomestic(keyword),
+                tmdbhSearchMgtv(keyword),
                 tmdbhSearchIqCom(keyword),
                 (async () => {
                     const html = await tmdbhSiteGetText(`https://hongguoduanju.com/search/${encodeURIComponent(keyword)}`);
@@ -6169,19 +6275,23 @@
                 })()
             ]);
             const candidates = mergeSiteSearchCandidates([
+                iqCn.status === "fulfilled" ? iqCn.value : [],
+                mgtv.status === "fulfilled" ? mgtv.value : [],
                 iqCom.status === "fulfilled" ? iqCom.value : [],
                 hongguo.status === "fulfilled" ? hongguo.value : [],
                 bili.status === "fulfilled" ? bili.value : []
-            ], 12, 4);
+            ], 15, 3);
             state.siteCandidates = candidates;
             state.siteMeta = null;
             renderBody();
             schedulePersistPanelState();
             if (candidates.length) {
                 const parts = [];
-                if (iqCom.status === "fulfilled") parts.push(`iq.com ${iqCom.value.length}`);
-                if (hongguo.status === "fulfilled") parts.push(`红果 ${hongguo.value.length}`);
-                if (bili.status === "fulfilled") parts.push(`B站 ${bili.value.length}`);
+                if (iqCn.status === "fulfilled" && iqCn.value.length) parts.push(`爱奇艺 ${iqCn.value.length}`);
+                if (mgtv.status === "fulfilled" && mgtv.value.length) parts.push(`芒果 ${mgtv.value.length}`);
+                if (iqCom.status === "fulfilled" && iqCom.value.length) parts.push(`iq.com ${iqCom.value.length}`);
+                if (hongguo.status === "fulfilled" && hongguo.value.length) parts.push(`红果 ${hongguo.value.length}`);
+                if (bili.status === "fulfilled" && bili.value.length) parts.push(`B站 ${bili.value.length}`);
                 toast(`「${keyword}」搜索结果：${parts.join("，")}，点击候选抓取分集`, "ok");
             } else {
                 toast(`「${keyword}」没有搜到相关剧集`, "err");
@@ -8012,7 +8122,7 @@
                     setLoading("site-fetch", true);
                     try {
                         if (!raw) {
-                            toast("先粘贴平台剧集页链接，或直接输入剧名搜索爱奇艺国际/红果/B站", "err");
+                            toast("先粘贴平台剧集页链接，或直接输入剧名搜索爱奇艺/芒果/iq.com/红果/B站", "err");
                         } else if (urlMatch) {
                             if (urlMatch[0] !== raw) {
                                 if (input) input.value = urlMatch[0];
@@ -8038,11 +8148,12 @@
                             recordSiteHistoryEntry({ url: pageUrl, title: result.title || candidate.title, platform: "哔哩哔哩" });
                             state.siteUrlQuery = pageUrl;
                             await applySiteEpisodes("哔哩哔哩", result);
-                        } else if (candidate.platform === "iqiyi" && candidate.url) {
-                            const result = await matchSiteSource(candidate.url).fetch(candidate.url, { config: configStore.get() });
-                            recordSiteHistoryEntry({ url: candidate.url, title: result.title || result.englishTitle || candidate.title, platform: "爱奇艺" });
+                        } else if (candidate.url && matchSiteSource(candidate.url)) {
+                            const site = matchSiteSource(candidate.url);
+                            const result = await site.fetch(candidate.url, { config: configStore.get() });
+                            recordSiteHistoryEntry({ url: candidate.url, title: result.title || result.englishTitle || candidate.title, platform: site.name });
                             state.siteUrlQuery = candidate.url;
-                            await applySiteEpisodes("爱奇艺", result);
+                            await applySiteEpisodes(site.name, result);
                         } else {
                             state.siteUrlQuery = `https://hongguoduanju.com/detail?series_id=${candidate.id}`;
                             await fetchHongguoSeriesById(candidate.id);
@@ -8687,7 +8798,7 @@
             sources.register({
                 id: "streaming",
                 name: "流媒体",
-                hint: "粘贴 爱奇艺/iq.com/腾讯/WeTV/优酷/youku.tv/B站/bilibili.tv/芒果/红果 链接，或输剧名搜爱奇艺国际+红果+B站",
+                hint: "粘贴 爱奇艺/iq.com/腾讯/WeTV/优酷/youku.tv/B站/bilibili.tv/芒果/红果 链接，或输剧名搜爱奇艺+芒果+iq.com+红果+B站",
                 alwaysLoadDetail: true,
                 async findById(id, env) {
                     const candidate = env && env.candidate;

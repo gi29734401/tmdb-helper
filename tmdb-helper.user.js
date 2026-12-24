@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         TMDB 助手（续更维护版）
 // @namespace    https://github.com/gi29734401/tmdb-helper
-// @version      1.0.16
+// @version      1.0.17
 // @description  基于原「TMDB 助手 v1.0.2」（MIT 协议）分叉续更：在 themoviedb.org 提供轻量搜索浮层（豆瓣 / 百度百科 / IMDb / 粘贴文本）、海报直传、季编辑器批量单集（灵活排期 + 过滤词剔除重编号 + 平台抓分集 + 分集缩略图抓取/去黑边/裁切/直传）、图片上传页直传及剧集组管理。
 // @author       weige146 (原作者), gi29734401
 // @license      MIT
@@ -33,6 +33,12 @@
      *   分叉并继续维护（原仓库已移除油猴版，转向 tmdb-editor-skill）。
      *
      * 更新日志（续更维护版）：
+     * - v1.0.17：
+     *   1) 优化季编辑器按钮分组与防误触体验：
+     *      - 「解析列表 / 📋 剪贴板」移回「粘贴分集列表」文本框与过滤词下方，不再紧贴流媒体链接框；
+     *      - 「⤓ 抓平台分集」高亮为主按钮并置于流媒体链接输入框正下方；
+     *      - 链接框（site-url）与全局搜索框（source-query）均支持按回车（Enter）直接抓取/搜索；
+     *      - 文本框为空且链接框有内容时，即使误点「解析列表」也会自动转交「抓平台分集」。
      * - v1.0.16：
      *   1) 修复季编辑器分集表格上方「清空」按钮歧义及无法清空草稿的问题：
      *      - 原「清空」（实际仅取消复选框勾选）改名为更明确的「取消全选」；
@@ -5439,9 +5445,19 @@
                         <label class="tmdbh-field">过滤词（TMDB-Import 同款：粘贴解析时命中标题的行剔除，剩余集自动重编号、保留原有缺集）
                             <input data-role="ep-filter-words" value="${tmdbhEscAttr(cfg.filters.words)}" placeholder="PV,预告,花絮,特典,NCOP,NCED">
                         </label>
+                        <div class="tmdbh-row" style="margin-top:6px;">
+                            <button class="tmdbh-btn" data-action="parse-episodes">解析列表</button>
+                            <button class="tmdbh-btn ${isLoading("ep-clipboard") ? "loading" : ""}" data-action="ep-clipboard" ${isLoading("ep-clipboard") ? "disabled" : ""} title="读取剪贴板内容并解析">📋 剪贴板</button>
+                        </div>
+                        <hr class="tmdbh-divider">
                         <label class="tmdbh-field">或粘贴流媒体平台剧集页链接抓分集（B站 / bilibili.tv / 爱奇艺 / iq.com / 腾讯 / WeTV / 芒果TV / 优酷 / youku.tv / 红果短剧）；直接输入剧名则并行搜索爱奇艺国际 + 红果 + B站
                             <input data-role="site-url" value="${tmdbhEscAttr(state.siteUrlQuery)}" placeholder="剧名搜索：如 凡人修仙传 ｜ 链接：iqiyi.com / iq.com / wetv.vip / youku.tv / bilibili.tv …">
                         </label>
+                        <div class="tmdbh-row" style="margin-top:6px;">
+                            <button class="tmdbh-btn primary ${isLoading("site-fetch") ? "loading" : ""}" data-action="site-fetch" ${isLoading("site-fetch") ? "disabled" : ""} title="从上面粘贴的平台链接抓取分集列表并填入表格（也可在输入框按回车）">⤓ 抓平台分集</button>
+                            <button class="tmdbh-btn ${isLoading("ep-load-existing") ? "loading" : ""}" data-action="ep-load-existing" ${isLoading("ep-load-existing") ? "disabled" : ""} title="把编辑器里已有的集载入表格，批量修正后覆盖提交">↺ 载入已有集</button>
+                            <button class="tmdbh-btn ${isLoading("ep-pull-tmdb") ? "loading" : ""}" data-action="ep-pull-tmdb" ${isLoading("ep-pull-tmdb") ? "disabled" : ""} title="tmdb-scraper 同款：用 TMDB API 读官方季分集（标题/日期/时长/简介/剧照直链），按集号合并进表格，只补空字段、不覆盖手填内容（需 API Key）">⤓ 从 TMDB 拉取本季</button>
+                        </div>
                         ${renderSiteHistoryBlock("site")}
                         ${state.siteCandidates.length ? `
                             <div class="tmdbh-site-cands">
@@ -5472,13 +5488,6 @@
                                 </div>
                             </div>
                             ${renderEnLookupBlock("site")}` : ""}
-                        <div class="tmdbh-row">
-                            <button class="tmdbh-btn" data-action="parse-episodes">解析列表</button>
-                            <button class="tmdbh-btn ${isLoading("ep-clipboard") ? "loading" : ""}" data-action="ep-clipboard" ${isLoading("ep-clipboard") ? "disabled" : ""} title="读取剪贴板内容并解析">📋 剪贴板</button>
-                            <button class="tmdbh-btn ${isLoading("site-fetch") ? "loading" : ""}" data-action="site-fetch" ${isLoading("site-fetch") ? "disabled" : ""} title="从上面粘贴的平台链接抓取分集列表并填入表格">⤓ 抓平台分集</button>
-                            <button class="tmdbh-btn ${isLoading("ep-load-existing") ? "loading" : ""}" data-action="ep-load-existing" ${isLoading("ep-load-existing") ? "disabled" : ""} title="把编辑器里已有的集载入表格，批量修正后覆盖提交">↺ 载入已有集</button>
-                            <button class="tmdbh-btn ${isLoading("ep-pull-tmdb") ? "loading" : ""}" data-action="ep-pull-tmdb" ${isLoading("ep-pull-tmdb") ? "disabled" : ""} title="tmdb-scraper 同款：用 TMDB API 读官方季分集（标题/日期/时长/简介/剧照直链），按集号合并进表格，只补空字段、不覆盖手填内容（需 API Key）">⤓ 从 TMDB 拉取本季</button>
-                        </div>
                     </div>
                 </aside>
                 <section class="tmdbh-detail">
@@ -7950,6 +7959,15 @@
                 } else if (action === "parse-episodes") {
                     const textarea = bodyEl.querySelector('[data-role="episode-text"]');
                     state.episodeText = textarea ? textarea.value : "";
+                    const siteInput = bodyEl.querySelector('[data-role="site-url"]');
+                    const siteRaw = String((siteInput && siteInput.value) || state.siteUrlQuery || "").trim();
+                    if (!state.episodeText.trim() && siteRaw) {
+                        const fetchBtn = bodyEl.querySelector('[data-action="site-fetch"]');
+                        if (fetchBtn) {
+                            fetchBtn.click();
+                            return;
+                        }
+                    }
                     const filtered = parseEpisodeListWithFilters(state.episodeText);
                     state.episodes = filtered.episodes;
                     state.stillStatus = new Map();
@@ -8490,12 +8508,29 @@
         }, true);
         root.addEventListener("keydown", (event) => {
             if (event.isComposing || event.keyCode === 229) return; // 组字期回车是选字，不触发快捷解析
+            const role = event.target && event.target.dataset && event.target.dataset.role;
+            if (event.key === "Enter" && !event.ctrlKey && !event.metaKey && !event.altKey && !event.shiftKey && !state.factsModal) {
+                if (role === "site-url") {
+                    event.preventDefault();
+                    const btn = bodyEl.querySelector('[data-action="site-fetch"]');
+                    if (btn) btn.click();
+                    return;
+                }
+                if (role === "source-query") {
+                    event.preventDefault();
+                    const btn = bodyEl.querySelector('[data-action="source-search"]');
+                    if (btn) btn.click();
+                    return;
+                }
+            }
             if ((event.ctrlKey || event.metaKey) && event.key === "Enter") {
                 if (state.factsModal) {
                     submitPrimaryFactsModal();
                     return;
                 }
-                const action = state.view === "episodes" ? "parse-episodes" : state.sourceTab === "text" ? "parse-entry" : "source-search";
+                const action = role === "site-url"
+                    ? "site-fetch"
+                    : state.view === "episodes" ? "parse-episodes" : state.sourceTab === "text" ? "parse-entry" : "source-search";
                 const btn = bodyEl.querySelector(`[data-action="${action}"]`);
                 if (btn) btn.click();
             }

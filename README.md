@@ -18,6 +18,9 @@
 
 ## 更新日志
 
+### v1.0.14
+- **修复爱奇艺分集播出日期与专辑首播日偏早的问题**：爱奇艺 `period` 字段常为后台提前建档期（如《嫡女烬华》提前 21 天、《云初令》提前 2 天），现优先采用 `publishTime` 按北京时间（UTC+8）换算真实上线日，仅对老剧重传（`publishTime` 比 `period` 晚超 180 天）保留原播 `period`。
+
 ### v1.0.13
 - **修复 TMDB 海报与剧照直传（`POST /image`）报 `HTTP 403`**：适配 TMDB 为 `kendoUpload` 新增的 `authenticity_token` CSRF 校验，自动提取并随 multipart 表单与 `X-CSRF-Token` 请求头提交（涵盖电影/剧集/季海报、图片页直传与单集剧照）。
 - **修复电影页「⬆ 写入译名/简介」读取 `en-US` 报 `HTTP 500` 及字段映射**：电影改走 `/movie/{id}/edit?language={lang}`（不带 `translate=true`），适配电影原名 `title` 与翻译片名 `{lang}_translated_title`（如 `en_US_translated_title`）。

@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         TMDB 助手（续更维护版）
 // @namespace    https://github.com/gi29734401/tmdb-helper
-// @version      1.0.13
+// @version      1.0.14
 // @description  基于原「TMDB 助手 v1.0.2」（MIT 协议）分叉续更：在 themoviedb.org 提供轻量搜索浮层（豆瓣 / 百度百科 / IMDb / 粘贴文本）、海报直传、季编辑器批量单集（灵活排期 + 过滤词剔除重编号 + 平台抓分集 + 分集缩略图抓取/去黑边/裁切/直传）、图片上传页直传及剧集组管理。
 // @author       weige146 (原作者), gi29734401
 // @license      MIT
@@ -33,6 +33,11 @@
      *   分叉并继续维护（原仓库已移除油猴版，转向 tmdb-editor-skill）。
      *
      * 更新日志（续更维护版）：
+     * - v1.0.14：
+     *   1) 修复爱奇艺抓取的分集播出日期与专辑首播日偏早/不对的问题（如《嫡女烬华》显示 2026-12-03
+     *      而非实际开播日 2026-12-24、《云初令》提前 2 天）：爱奇艺 period 常为后台建档期，现优先采用
+     *      publishTime 按北京时间（UTC+8）换算真实上线日，仅对老剧重传（publishTime 比 period 晚超
+     *      180 天）保留原播 period。
      * - v1.0.13：
      *   1) 修复 TMDB 海报与剧照直传（POST /image）报 HTTP 403「Something went wrong with your request」：
      *      TMDB 近期为 kendoUpload 新增了 authenticity_token 校验；现从 kendoUpload 配置（及页面
@@ -2771,6 +2776,28 @@
         return upgradeIqiyiFallbackUrl(raw, sizes, orientation);
     }
 
+    // 爱奇艺时间戳（毫秒/秒）→ 北京时间（UTC+8）YYYY-MM-DD，避免跨时区差一天
+    function iqiyiEpochToCstDate(ts) {
+        const num = Number(ts);
+        if (!Number.isFinite(num) || num <= 0) return "";
+        const ms = num > 1e11 ? num : num * 1000;
+        const d = new Date(ms + 8 * 3600 * 1000);
+        if (Number.isNaN(d.getTime())) return "";
+        return `${d.getUTCFullYear()}-${tmdbhPad2(d.getUTCMonth() + 1)}-${tmdbhPad2(d.getUTCDate())}`;
+    }
+
+    // 爱奇艺日期裁决：period 常为后台提前建档期，publishTime 才是实际对外上线日；
+    // 仅当 publishTime 比 period 晚超 180 天（老剧重传上线）时保留原播 period。
+    function resolveIqiyiAirDate(publishTime, periodRaw) {
+        const pubDate = iqiyiEpochToCstDate(publishTime);
+        const periodDate = normalizeAirDate(periodRaw || "");
+        if (!pubDate) return periodDate;
+        if (!periodDate) return pubDate;
+        const diffDays = (Date.parse(pubDate) - Date.parse(periodDate)) / 86400000;
+        if (Number.isFinite(diffDays) && diffDays > 180) return periodDate;
+        return pubDate;
+    }
+
     function mapIqiyiEpisodes(epsodelist) {
         const eps = Array.isArray(epsodelist) ? epsodelist : [];
         return eps.map((ep) => {
@@ -2783,7 +2810,7 @@
             return {
                 episodeNumber: Number(ep.order) || 0,
                 name: String(ep.subtitle || ep.name || "").trim(),
-                airDate: normalizeAirDate(ep.period || ""),
+                airDate: resolveIqiyiAirDate(ep.publishTime, ep.period),
                 runtime,
                 overview: String(ep.description || "").replace(/\s*\n\s*/g, " ").trim(),
                 stillUrl,
@@ -3671,7 +3698,10 @@
                     cover = upgradeIqiyiImageUrl(rawCover, coverSizes, "portrait");
                     const fallback = upgradeIqiyiFallbackUrl(rawCover, coverSizes, "portrait");
                     coverFallback = fallback && fallback !== cover ? fallback : "";
-                    date = String(d.period || d.formatPeriod || "").trim();
+                    date = resolveIqiyiAirDate(
+                        d.publishTime || (d.firstVideo && d.firstVideo.publishTime),
+                        d.period || d.formatPeriod
+                    );
                     year = parseYearValue(date);
                     runtime = parseSiteDurationMinutes(d.duration);
                     episodeCnt = Number(d.videoCount) || Number(d.latestOrder) || 0;

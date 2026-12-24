@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         TMDB 助手（续更维护版）
 // @namespace    https://github.com/gi29734401/tmdb-helper
-// @version      1.0.14
+// @version      1.0.15
 // @description  基于原「TMDB 助手 v1.0.2」（MIT 协议）分叉续更：在 themoviedb.org 提供轻量搜索浮层（豆瓣 / 百度百科 / IMDb / 粘贴文本）、海报直传、季编辑器批量单集（灵活排期 + 过滤词剔除重编号 + 平台抓分集 + 分集缩略图抓取/去黑边/裁切/直传）、图片上传页直传及剧集组管理。
 // @author       weige146 (原作者), gi29734401
 // @license      MIT
@@ -33,6 +33,12 @@
      *   分叉并继续维护（原仓库已移除油猴版，转向 tmdb-editor-skill）。
      *
      * 更新日志（续更维护版）：
+     * - v1.0.15：
+     *   1) 新增跨页面持久化的流媒体链接历史记录（最多保留 25 条，自动去重，季编辑器「抓平台分集」与
+     *      全局「搜索 → 流媒体」共用）：
+     *      - 每次成功抓取流媒体链接或点选流媒体候选时自动记录片名、平台、链接与关联剧集 tvId；
+     *      - 输入框下方新增「🕒 历史」折叠面板（匹配当前剧集 tvId 的链接自动带「本剧」标记置顶，
+     *        输入框为空时提供 1 键直达快捷胶囊），点选即可填入并立即抓取，支持单条删除与一键清空。
      * - v1.0.14：
      *   1) 修复爱奇艺抓取的分集播出日期与专辑首播日偏早/不对的问题（如《嫡女烬华》显示 2026-12-03
      *      而非实际开播日 2026-12-24、《云初令》提前 2 天）：爱奇艺 period 常为后台建档期，现优先采用
@@ -325,6 +331,68 @@
             }
             return this.get();
         }
+    }
+
+    const TMDBH_SITE_HISTORY_KEY = "Tmdb.Helper.SiteHistory";
+    const TMDBH_SITE_HISTORY_MAX = 25;
+
+    function tmdbhNormalizeSiteHistory(raw) {
+        const arr = Array.isArray(raw) ? raw : [];
+        const out = [];
+        const seen = new Set();
+        for (const item of arr) {
+            if (!item || typeof item !== "object") continue;
+            const url = String(item.url || "").trim();
+            if (!/^https?:\/\//i.test(url) || seen.has(url)) continue;
+            seen.add(url);
+            const tvId = Number(item.tvId);
+            const ts = Number(item.ts);
+            out.push({
+                url,
+                title: String(item.title || "").trim(),
+                platform: String(item.platform || "").trim(),
+                tvId: Number.isFinite(tvId) && tvId > 0 ? Math.round(tvId) : 0,
+                ts: Number.isFinite(ts) && ts > 0 ? Math.round(ts) : 0
+            });
+            if (out.length >= TMDBH_SITE_HISTORY_MAX) break;
+        }
+        return out;
+    }
+
+    function tmdbhRecordSiteHistory(list, entry, max = TMDBH_SITE_HISTORY_MAX) {
+        const clean = tmdbhNormalizeSiteHistory(list);
+        const url = String(entry && entry.url || "").trim();
+        if (!/^https?:\/\//i.test(url)) return clean;
+        const prev = clean.find((item) => item.url === url);
+        const rest = clean.filter((item) => item.url !== url);
+        const rawTvId = Number(entry && entry.tvId);
+        const tvId = Number.isFinite(rawTvId) && rawTvId > 0 ? Math.round(rawTvId) : (prev ? prev.tvId : 0);
+        const next = {
+            url,
+            title: String(entry && entry.title || "").trim() || (prev ? prev.title : ""),
+            platform: String(entry && entry.platform || "").trim() || (prev ? prev.platform : ""),
+            tvId,
+            ts: Number(entry && entry.ts) > 0 ? Math.round(Number(entry.ts)) : Date.now()
+        };
+        return [next, ...rest].slice(0, Math.max(1, Number(max) || TMDBH_SITE_HISTORY_MAX));
+    }
+
+    function tmdbhOrderSiteHistory(list, currentTvId) {
+        const clean = tmdbhNormalizeSiteHistory(list);
+        const targetId = Number(currentTvId) > 0 ? Math.round(Number(currentTvId)) : 0;
+        if (!targetId) return clean;
+        const matched = [];
+        const others = [];
+        for (const item of clean) {
+            if (item.tvId === targetId) matched.push(item);
+            else others.push(item);
+        }
+        return [...matched, ...others];
+    }
+
+    function tmdbhRemoveSiteHistory(list, url) {
+        const target = String(url || "").trim();
+        return tmdbhNormalizeSiteHistory(list).filter((item) => item.url !== target);
     }
 
 
@@ -4650,6 +4718,46 @@
         }
         .tmdbh-modal-check input[type="checkbox"] { width: auto; margin: 0; flex: none; }
         .tmdbh-warn-tag { color: var(--tmdbh-warn-ink); font-size: 11px; font-weight: 600; }
+        /* —— 流媒体链接历史记录 —— */
+        .tmdbh-hist-bar {
+            display: flex; align-items: center; flex-wrap: wrap; gap: 6px; margin-top: 6px;
+        }
+        .tmdbh-hist-box {
+            margin-top: 6px; padding: 8px 10px; border-radius: 12px;
+            border: 1px solid var(--tmdbh-border-soft); background: var(--tmdbh-field-bg);
+        }
+        .tmdbh-hist-head {
+            display: flex; align-items: center; justify-content: space-between; gap: 8px;
+            font-size: 11px; color: var(--tmdbh-muted); margin-bottom: 6px;
+        }
+        .tmdbh-hist-list {
+            display: flex; flex-direction: column; gap: 4px; max-height: 200px; overflow: auto;
+        }
+        .tmdbh-hist-row {
+            display: flex; align-items: center; gap: 4px;
+        }
+        .tmdbh-hist-pick {
+            flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 1px;
+            text-align: left; padding: 5px 8px; border-radius: 8px;
+            border: 1px solid var(--tmdbh-border-soft); background: var(--tmdbh-glass-soft);
+            color: var(--tmdbh-text); cursor: pointer; font: inherit;
+            transition: border-color .15s ease, background .15s ease;
+        }
+        .tmdbh-hist-pick:hover { border-color: var(--tmdbh-accent); background: var(--tmdbh-highlight); }
+        .tmdbh-hist-pick strong {
+            font-size: 12px; display: flex; align-items: center; gap: 5px;
+            overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+        }
+        .tmdbh-hist-pick small {
+            font-size: 10px; color: var(--tmdbh-muted);
+            overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+        }
+        .tmdbh-hist-del {
+            flex: none; width: 24px; height: 24px; padding: 0; border-radius: 7px;
+            border: 1px solid transparent; background: transparent; color: var(--tmdbh-muted);
+            cursor: pointer; font-size: 11px; line-height: 1;
+        }
+        .tmdbh-hist-del:hover { color: var(--tmdbh-err); border-color: var(--tmdbh-border-soft); background: var(--tmdbh-glass-soft); }
         @media (max-width: 900px) {
             .tmdbh-window { min-width: 340px; }
             .tmdbh-layout { grid-template-columns: 1fr; grid-template-rows: minmax(150px, 36%) minmax(0, 1fr); }
@@ -4707,6 +4815,8 @@
             groupDraftType: 1,
             episodeText: "",
             siteUrlQuery: "",
+            siteHistoryOpen: false,
+            streamHistoryOpen: false,
             siteCandidates: [],
             siteMeta: null,
             episodes: [],
@@ -4930,6 +5040,7 @@
                             <button class="tmdbh-btn primary ${isLoading(`search-${active}`) ? "loading" : ""}" data-action="source-search" ${isLoading(`search-${active}`) ? "disabled" : ""}>${searchBtnLabel}</button>
                         </div>
                         ${active === "imdb" ? renderApiKeyInline() : ""}
+                        ${active === "streaming" ? renderSiteHistoryBlock("stream") : ""}
                     `}
                     <div data-role="candidates"></div>
                 </div>
@@ -4959,6 +5070,82 @@
                 ${line("出品方", rec.companies)}
                 ${line("播出平台", rec.networks)}
                 ${line("语言", rec.languages)}
+            `;
+        }
+
+        function loadSiteHistory() {
+            try {
+                return tmdbhNormalizeSiteHistory(JSON.parse(storage.get(TMDBH_SITE_HISTORY_KEY) || "[]"));
+            } catch (err) {
+                return [];
+            }
+        }
+
+        function saveSiteHistory(list) {
+            const clean = tmdbhNormalizeSiteHistory(list);
+            try {
+                storage.set(TMDBH_SITE_HISTORY_KEY, JSON.stringify(clean));
+            } catch (err) { /* 存储不可用时忽略 */ }
+            return clean;
+        }
+
+        function currentHistoryTvId() {
+            if (pageContext.mediaType === "tv") return Number(pageContext.tvId || pageContext.id || 0) || 0;
+            return 0;
+        }
+
+        function recordSiteHistoryEntry(entry) {
+            const url = String(entry && entry.url || "").trim();
+            if (!/^https?:\/\//i.test(url)) return;
+            const next = tmdbhRecordSiteHistory(loadSiteHistory(), {
+                url,
+                title: entry.title,
+                platform: entry.platform,
+                tvId: currentHistoryTvId()
+            });
+            saveSiteHistory(next);
+        }
+
+        function renderSiteHistoryBlock(scope) {
+            const isSite = scope === "site";
+            const currentTvId = currentHistoryTvId();
+            const items = tmdbhOrderSiteHistory(loadSiteHistory(), currentTvId);
+            if (!items.length) return "";
+            const isOpen = isSite ? state.siteHistoryOpen : state.streamHistoryOpen;
+            const currentVal = isSite ? String(state.siteUrlQuery || "").trim() : String(state.searchQuery.streaming || "").trim();
+            const top = items[0];
+            const topIsCurrentShow = currentTvId > 0 && top.tvId === currentTvId;
+            const quickLabel = top.title || tmdbhTruncate(top.url.replace(/^https?:\/\/(?:www\.)?/i, ""), 28);
+            const showQuick = !currentVal && (topIsCurrentShow || isSite);
+            return `
+                <div class="tmdbh-hist-bar">
+                    <button type="button" class="tmdbh-btn compact" data-action="${isSite ? "site" : "stream"}-history-toggle" title="展开/收起最近抓过的流媒体链接历史">🕒 历史 (${items.length}) ${isOpen ? "▴" : "▾"}</button>
+                    ${showQuick ? `<button type="button" class="tmdbh-btn compact" data-action="${isSite ? "site" : "stream"}-history-pick" data-hist-url="${tmdbhEscAttr(top.url)}" title="点击填入并抓取：${tmdbhEscAttr(top.url)}">${topIsCurrentShow ? "本剧 · " : "最近 · "}${tmdbhEsc(tmdbhTruncate(quickLabel, 20))}</button>` : ""}
+                </div>
+                ${isOpen ? `
+                    <div class="tmdbh-hist-box">
+                        <div class="tmdbh-hist-head">
+                            <span>最近流媒体链接（点击直接填入并抓取）</span>
+                            <button type="button" class="tmdbh-btn compact danger" data-action="${isSite ? "site" : "stream"}-history-clear">清空</button>
+                        </div>
+                        <div class="tmdbh-hist-list">
+                            ${items.map((item) => {
+                                const isCur = currentTvId > 0 && item.tvId === currentTvId;
+                                const label = item.title || item.url.replace(/^https?:\/\/(?:www\.)?/i, "");
+                                const shortUrl = item.url.replace(/^https?:\/\/(?:www\.)?/i, "");
+                                return `
+                                    <div class="tmdbh-hist-row">
+                                        <button type="button" class="tmdbh-hist-pick" data-action="${isSite ? "site" : "stream"}-history-pick" data-hist-url="${tmdbhEscAttr(item.url)}" title="${tmdbhEscAttr(item.url)}">
+                                            <strong>${isCur ? `<span class="tmdbh-en-tag">本剧</span>` : ""}${tmdbhEsc(label)}</strong>
+                                            <small>${tmdbhEsc([item.platform, shortUrl].filter(Boolean).join(" · "))}</small>
+                                        </button>
+                                        <button type="button" class="tmdbh-hist-del" data-action="${isSite ? "site" : "stream"}-history-del" data-hist-url="${tmdbhEscAttr(item.url)}" title="删除这条历史">✕</button>
+                                    </div>
+                                `;
+                            }).join("")}
+                        </div>
+                    </div>
+                ` : ""}
             `;
         }
 
@@ -5250,6 +5437,7 @@
                         <label class="tmdbh-field">或粘贴流媒体平台剧集页链接抓分集（B站 / bilibili.tv / 爱奇艺 / iq.com / 腾讯 / WeTV / 芒果TV / 优酷 / youku.tv / 红果短剧）；直接输入剧名则并行搜索爱奇艺国际 + 红果 + B站
                             <input data-role="site-url" value="${tmdbhEscAttr(state.siteUrlQuery)}" placeholder="剧名搜索：如 凡人修仙传 ｜ 链接：iqiyi.com / iq.com / wetv.vip / youku.tv / bilibili.tv …">
                         </label>
+                        ${renderSiteHistoryBlock("site")}
                         ${state.siteCandidates.length ? `
                             <div class="tmdbh-site-cands">
                                 ${state.siteCandidates.map((cand, index) => `
@@ -5665,6 +5853,7 @@
                         const result = await site.fetch(targetUrl, { config, metaOnly: true });
                         const record = siteResultToUnifiedRecord(site.name, result, targetUrl);
                         if (!record.title) throw new Error(`${site.name} 未返回标题信息`);
+                        recordSiteHistoryEntry({ url: targetUrl, title: record.title, platform: record.platformName || site.name });
                         state.candidates = [record];
                         applyRecordToState(record);
                         toast(`已从「${site.name}」载入：${record.title}${record.englishTitle ? `（${record.englishTitle}）` : ""}`, "ok");
@@ -5817,6 +6006,9 @@
                     }
                 }
                 if (candidate.imdb && !record.imdb) record.imdb = candidate.imdb;
+                if (record.source === "streaming" && record.url) {
+                    recordSiteHistoryEntry({ url: record.url, title: record.title, platform: record.platformName || "流媒体" });
+                }
                 state.candidates = state.candidates.map((item, i) => (i === Number(index) ? record : item));
                 applyRecordToState(record);
                 toast(`已载入：${record.title}`, "ok");
@@ -5941,6 +6133,7 @@
             const site = matchSiteSource(url);
             if (!site) throw new Error("没有匹配的平台抓取器（支持：B站/bilibili.tv / 爱奇艺/iq.com / 腾讯/wetv.vip / 芒果TV / 优酷/youku.tv / 红果短剧；输入剧名则搜索爱奇艺国际 + 红果 + B站）");
             const result = await site.fetch(url, { config: configStore.get() });
+            recordSiteHistoryEntry({ url, title: result.title || result.englishTitle || "", platform: site.name });
             await applySiteEpisodes(site.name, result);
         }
 
@@ -5981,8 +6174,11 @@
         }
 
         async function fetchHongguoSeriesById(seriesId) {
-            const html = await tmdbhSiteGetText(`https://hongguoduanju.com/detail?series_id=${seriesId}`);
-            await applySiteEpisodes("红果短剧", parseHongguoSeries(html));
+            const url = `https://hongguoduanju.com/detail?series_id=${seriesId}`;
+            const html = await tmdbhSiteGetText(url);
+            const result = parseHongguoSeries(html);
+            recordSiteHistoryEntry({ url, title: result.title || "", platform: "红果短剧" });
+            await applySiteEpisodes("红果短剧", result);
         }
 
         // 平台抓到的封面一键直传为季海报 / 剧集主词条海报：同源抓官方海报页拿上传配置，下载封面 → 规范处理 → POST /image
@@ -7814,10 +8010,17 @@
                     try {
                         if (candidate.platform === "bilibili") {
                             const pageUrl = `https://www.bilibili.com/bangumi/play/ss${candidate.id}`;
-                            await applySiteEpisodes("哔哩哔哩", await matchSiteSource(pageUrl).fetch(pageUrl, { config: configStore.get() }));
+                            const result = await matchSiteSource(pageUrl).fetch(pageUrl, { config: configStore.get() });
+                            recordSiteHistoryEntry({ url: pageUrl, title: result.title || candidate.title, platform: "哔哩哔哩" });
+                            state.siteUrlQuery = pageUrl;
+                            await applySiteEpisodes("哔哩哔哩", result);
                         } else if (candidate.platform === "iqiyi" && candidate.url) {
-                            await applySiteEpisodes("爱奇艺", await matchSiteSource(candidate.url).fetch(candidate.url, { config: configStore.get() }));
+                            const result = await matchSiteSource(candidate.url).fetch(candidate.url, { config: configStore.get() });
+                            recordSiteHistoryEntry({ url: candidate.url, title: result.title || result.englishTitle || candidate.title, platform: "爱奇艺" });
+                            state.siteUrlQuery = candidate.url;
+                            await applySiteEpisodes("爱奇艺", result);
                         } else {
+                            state.siteUrlQuery = `https://hongguoduanju.com/detail?series_id=${candidate.id}`;
                             await fetchHongguoSeriesById(candidate.id);
                         }
                     } catch (err) {
@@ -7825,6 +8028,53 @@
                     } finally {
                         setLoading("site-fetch", false);
                     }
+                } else if (action === "site-history-toggle") {
+                    state.siteHistoryOpen = !state.siteHistoryOpen;
+                    renderBody();
+                } else if (action === "site-history-pick") {
+                    const url = String(actionEl.dataset.histUrl || "").trim();
+                    if (!url) return;
+                    state.siteUrlQuery = url;
+                    state.siteHistoryOpen = false;
+                    const input = bodyEl.querySelector('[data-role="site-url"]');
+                    if (input) input.value = url;
+                    setLoading("site-fetch", true);
+                    try {
+                        await fetchEpisodesFromSiteUrl(url);
+                    } catch (err) {
+                        toast(`抓取失败：${err.message}`, "err");
+                    } finally {
+                        setLoading("site-fetch", false);
+                    }
+                } else if (action === "site-history-del") {
+                    const url = String(actionEl.dataset.histUrl || "").trim();
+                    saveSiteHistory(tmdbhRemoveSiteHistory(loadSiteHistory(), url));
+                    renderBody();
+                } else if (action === "site-history-clear") {
+                    saveSiteHistory([]);
+                    state.siteHistoryOpen = false;
+                    renderBody();
+                    toast("已清空流媒体链接历史", "ok");
+                } else if (action === "stream-history-toggle") {
+                    state.streamHistoryOpen = !state.streamHistoryOpen;
+                    renderBody();
+                } else if (action === "stream-history-pick") {
+                    const url = String(actionEl.dataset.histUrl || "").trim();
+                    if (!url) return;
+                    state.searchQuery.streaming = url;
+                    state.streamHistoryOpen = false;
+                    const input = bodyEl.querySelector('[data-role="source-query"]');
+                    if (input) input.value = url;
+                    await runSourceSearch("streaming");
+                } else if (action === "stream-history-del") {
+                    const url = String(actionEl.dataset.histUrl || "").trim();
+                    saveSiteHistory(tmdbhRemoveSiteHistory(loadSiteHistory(), url));
+                    renderBody();
+                } else if (action === "stream-history-clear") {
+                    saveSiteHistory([]);
+                    state.streamHistoryOpen = false;
+                    renderBody();
+                    toast("已清空流媒体链接历史", "ok");
                 } else if (action === "site-en-copy") {
                     const en = state.siteMeta && state.siteMeta.englishTitle;
                     if (!en) return;

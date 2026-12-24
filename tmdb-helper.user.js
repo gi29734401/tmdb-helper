@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         TMDB 助手（续更维护版）
 // @namespace    https://github.com/gi29734401/tmdb-helper
-// @version      1.0.15
+// @version      1.0.16
 // @description  基于原「TMDB 助手 v1.0.2」（MIT 协议）分叉续更：在 themoviedb.org 提供轻量搜索浮层（豆瓣 / 百度百科 / IMDb / 粘贴文本）、海报直传、季编辑器批量单集（灵活排期 + 过滤词剔除重编号 + 平台抓分集 + 分集缩略图抓取/去黑边/裁切/直传）、图片上传页直传及剧集组管理。
 // @author       weige146 (原作者), gi29734401
 // @license      MIT
@@ -33,6 +33,11 @@
      *   分叉并继续维护（原仓库已移除油猴版，转向 tmdb-editor-skill）。
      *
      * 更新日志（续更维护版）：
+     * - v1.0.16：
+     *   1) 修复季编辑器分集表格上方「清空」按钮歧义及无法清空草稿的问题：
+     *      - 原「清空」（实际仅取消复选框勾选）改名为更明确的「取消全选」；
+     *      - 新增「🗑 清空列表」按钮，一键清空当前分集表格、解析框文本、平台信息卡、候选列表与缩略图
+     *        预处理缓存，并立即同步写入本地存储（刷新页面不会再把旧草稿恢复回来）。
      * - v1.0.15：
      *   1) 新增跨页面持久化的流媒体链接历史记录（最多保留 25 条，自动去重，季编辑器「抓平台分集」与
      *      全局「搜索 → 流媒体」共用）：
@@ -5484,7 +5489,8 @@
                         </div>
                         <div class="tmdbh-row" style="margin-top:0;">
                             <button class="tmdbh-btn" data-action="ep-check-all" ${rows.length ? "" : "disabled"}>全选</button>
-                            <button class="tmdbh-btn" data-action="ep-check-none" ${rows.length ? "" : "disabled"}>清空</button>
+                            <button class="tmdbh-btn" data-action="ep-check-none" ${rows.length ? "" : "disabled"} title="取消勾选所有分集（不删除列表）">取消全选</button>
+                            <button class="tmdbh-btn danger" data-action="ep-clear-list" ${rows.length || state.episodeText || state.siteMeta || state.siteCandidates.length ? "" : "disabled"} title="清空当前分集列表、解析草稿、平台信息卡与缩略图缓存（刷新后不再恢复）">🗑 清空列表</button>
                             ${rows.length ? `<button class="tmdbh-btn" data-action="ep-export-tsv" title="复制为 TSV（集数/标题/日期/时长/简介/缩略图），可回贴到解析框">⇪ 导出 TSV</button>` : ""}
                         </div>
                         ${table || `<div class="tmdbh-empty">左侧生成排期或粘贴分集列表后，这里出现可编辑表格</div>`}
@@ -8143,6 +8149,31 @@
                     const checked = action === "ep-check-all";
                     for (const ep of state.episodes) state.epSelected.set(ep.episodeNumber, checked);
                     renderBody();
+                } else if (action === "ep-clear-list") {
+                    if (state.submitting) {
+                        toast("正在提交分集中，请先点「停止」再清空列表", "err");
+                        return;
+                    }
+                    state.episodes = [];
+                    state.episodeText = "";
+                    state.epSelected.clear();
+                    state.epStatus.clear();
+                    state.stillStatus.clear();
+                    stillFiles.clear();
+                    state.siteMeta = null;
+                    state.siteCandidates = [];
+                    state.lastFailed = [];
+                    state.finished = false;
+                    state.progress = 0;
+                    state.progressText = "";
+                    if (state.enLookupTarget === "site") {
+                        state.enLookupTarget = "";
+                        state.enLookupCandidates = [];
+                        state.enLookupError = "";
+                    }
+                    persistPanelStateNow();
+                    renderBody();
+                    toast("已清空分集列表与草稿", "ok");
                 } else if (action === "ep-stop") {
                     state.stopRequested = true;
                     toast("将在当前单集提交完成后停止");
